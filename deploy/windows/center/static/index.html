@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Open-XiaoAI · 管理中心</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar wrap">
+        <div class="brand">
+          <svg viewBox="0 0 40 40" aria-hidden="true">
+            <rect width="40" height="40" rx="13" fill="#155d50" />
+            <path
+              d="M9 18v4m5-9v14m6-19v24m6-18v12m5-8v4"
+              stroke="#c8f699"
+              stroke-width="3"
+              stroke-linecap="round"
+            /></svg
+          >Open-XiaoAI <span>管理中心</span>
+        </div>
+        <div class="sync">
+          <i id="dot"></i><span id="sync">连接中</span><button id="refresh" aria-label="立即刷新">↻</button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <nav aria-label="主导航">
+        <button data-tab="overview" class="active">运行概览</button><button data-tab="music">音乐测试</button
+        ><button data-tab="settings">配置管理</button><button data-tab="logs">运行日志</button>
+      </nav>
+      <div id="pending" class="banner" hidden>配置已保存。请在空闲时全部重启，使服务加载新的配置。</div>
+      <section id="overview">
+        <div class="title">
+          <div>
+            <h1>服务概览</h1>
+            <p>Windows 本机 · 127.0.0.1:59420</p>
+          </div>
+          <div class="buttons">
+            <button data-action="start" class="primary">▷ 全部启动</button
+            ><button data-action="restart">全部重启</button
+            ><button class="warn" data-action="stop">全部停止</button>
+          </div>
+        </div>
+        <div class="cards">
+          <article class="hero">
+            <span>核心服务就绪</span><strong id="ready">—</strong><small id="clients">等待网关状态</small
+            ><svg viewBox="0 0 130 80" aria-hidden="true">
+              <path
+                d="M0 40h14m6-8v16m9-28v40m9-29v18m9-44v70m9-55v40m9-28v16m9-32v48m9-32v16m9-19v22m9-15v8m9-4h18"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="5"
+                stroke-linecap="round"
+              />
+            </svg>
+          </article>
+          <article>
+            <span>家庭曲库</span><strong id="tracks">—</strong><small id="library">等待索引</small>
+          </article>
+          <article>
+            <span>网易云同步</span><strong id="online">—</strong><small id="live">仅检索元数据</small>
+          </article>
+          <article>
+            <span>小爱音箱</span><strong id="speaker">—</strong><small id="peer">4399 · 设备连接</small>
+          </article>
+        </div>
+        <div class="panel">
+          <div class="panelhead">
+            <h2>服务与资源</h2>
+            <small>每 5 秒更新 · 含子进程</small>
+          </div>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>服务</th>
+                  <th>状态</th>
+                  <th>端口</th>
+                  <th>CPU</th>
+                  <th>内存</th>
+                  <th>运行时长</th>
+                  <th>管理</th>
+                </tr>
+              </thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <div class="foot">
+            <span id="message" role="status">正在读取服务状态…</span
+            ><button data-tab="logs" class="link">查看日志 →</button>
+          </div>
+        </div>
+        <p class="note">
+          Hermes 与语音网关共享临时密钥，使用全部启停；桥接可以单独操作。停止核心服务不会退出管理中心或
+          Songloft。
+        </p>
+        <div class="split">
+          <article>
+            <label class="toggle"
+              >登录 Windows 后启动<input id="startup" type="checkbox" role="switch"
+            /></label>
+            <p>仅当前用户。启动管理中心和三个核心服务，Songloft 需另行启动。</p>
+          </article>
+          <article>
+            <div class="toggle">故障恢复<button class="link" data-tab="settings">前往配置 →</button></div>
+            <p id="recovery">默认关闭</p>
+          </article>
+        </div>
+      </section>
+      <section id="music" hidden>
+        <div class="title">
+          <div>
+            <h1>音乐测试</h1>
+            <p>搜索不会改变播放队列。请仅输入歌名和歌手。</p>
+          </div>
+          <a id="songlink" target="_blank" rel="noreferrer">打开 Songloft ↗</a>
+        </div>
+        <article>
+          <h2>点歌检索</h2>
+          <p id="tiers">家庭曲库 → 已同步歌单 → 实时搜索</p>
+          <form id="search">
+            <input
+              required
+              id="query"
+              maxlength="100"
+              placeholder="搜索歌名或歌手"
+              aria-label="歌名或歌手"
+            /><button class="primary">搜索</button>
+          </form>
+          <div id="results" aria-live="polite"></div>
+        </article>
+        <div class="split">
+          <article>
+            <h2>电脑本地试听</h2>
+            <p>选取你自己的音频文件，仅在浏览器播放，不上传、不调用音箱。</p>
+            <input id="file" type="file" accept="audio/*" aria-label="本地音频" /><audio
+              id="audio"
+              controls
+            ></audio>
+          </article>
+          <article>
+            <h2>曲库连接</h2>
+            <p>
+              检查已保存的 Songloft 令牌能否读取曲库。网易云仅显示匹配信息，请在已登录的播放器中验证播放。
+            </p>
+            <button data-check="songloft">测试曲库连接</button>
+            <p id="queue"></p>
+          </article>
+        </div>
+      </section>
+      <section id="settings" hidden>
+        <div class="title">
+          <div>
+            <h1>配置管理</h1>
+            <p>仅修改本机配置。密钥留空表示保留，保存后按需重启。</p>
+          </div>
+        </div>
+        <form id="options" autocomplete="off">
+          <div class="split">
+            <article>
+              <h2>音乐服务</h2>
+              <label class="toggle"
+                >启用 Songloft<input name="songloft" type="checkbox" role="switch" /></label
+              ><label>曲库根地址<input name="url" type="url" placeholder="http://127.0.0.1:58091" /></label
+              ><label>永久令牌<input name="token" type="password" autocomplete="new-password" /></label>
+              <p>更换地址时必须输入新令牌，不要附带 Bearer 前缀。</p>
+              <label class="toggle"
+                >网易云同步歌单<input name="netease_metadata" type="checkbox" role="switch" /></label
+              ><label class="toggle"
+                >未命中时联网检索<input name="netease_live_search" type="checkbox" role="switch"
+              /></label>
+              <p>开启后将自动包含已同步歌单，并可能发送音乐关键词至插件。</p>
+              <button type="button" data-check="songloft">验证已保存的令牌</button>
+            </article>
+            <article>
+              <h2>语音与唤醒</h2>
+              <label
+                >唤醒词（每行一个，留空沿用项目默认）<textarea
+                  name="keywords"
+                  rows="3"
+                  placeholder="你好小智"
+                ></textarea>
+              </label>
+              <div class="pair">
+                <label
+                  >会话超时 / 秒<input type="number" min="5" max="120" required name="wake_timeout" /></label
+                ><label>识别线程<input type="number" min="1" max="16" required name="asr_threads" /></label>
+              </div>
+              <label
+                >语音检测阈值 · 越低越灵敏<input
+                  type="number"
+                  min="0.01"
+                  max="0.99"
+                  step="0.01"
+                  required
+                  name="vad_threshold" /></label
+              ><label
+                >语音输出<select name="output">
+                  <option value="native_xiaomi">小爱原生语音</option>
+                  <option value="edge">Edge 在线合成（发送播报文本到云端）</option>
+                </select></label
+              >
+              <p>修改后需全部重启。局域网监听只能在本机配置文件中开启。</p>
+            </article>
+            <article>
+              <h2>AI 对话 · DeepSeek</h2>
+              <label>模型名称<input name="model" maxlength="80" required /></label
+              ><label>API 密钥<input type="password" autocomplete="new-password" name="key" /></label>
+              <p>此检查仅向 DeepSeek 请求模型列表，不发起对话。</p>
+              <button type="button" data-check="deepseek">验证已保存的密钥</button>
+            </article>
+            <article>
+              <h2>服务维护</h2>
+              <label class="toggle"
+                >进程异常退出后恢复<input name="auto_recover" type="checkbox" role="switch"
+              /></label>
+              <p>
+                仅管理中心运行时有效，连续最多尝试 3 次。手动停机后暂停，正常启动后重新监控。不会启动或停止
+                Songloft。
+              </p>
+              <p>登录自启可以在运行概览中单独设置。</p>
+            </article>
+          </div>
+          <div class="save">
+            <button type="button" id="reset">重新读取</button
+            ><button class="primary" id="save">保存配置</button>
+          </div>
+        </form>
+      </section>
+      <section id="logs" hidden>
+        <div class="title">
+          <div>
+            <h1>运行日志</h1>
+            <p>仅展示脱敏事件，不显示原始会话、地址、凭据或音频内容。</p>
+          </div>
+          <select id="logname" aria-label="日志来源">
+            <option value="center">管理中心</option>
+            <option value="hermes">Hermes Agent</option>
+            <option value="gateway">Voice Gateway</option>
+            <option value="bridge">Open-XiaoAI</option>
+          </select>
+        </div>
+        <pre id="events"></pre>
+      </section>
+      <footer>OPEN-XIAOAI &nbsp; / &nbsp; WINDOWS <span>仅限本机访问</span></footer>
+    </main>
+    <div role="status" id="toast" hidden></div>
+  </body>
+</html>

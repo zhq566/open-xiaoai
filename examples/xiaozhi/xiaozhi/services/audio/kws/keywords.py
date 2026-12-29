@@ -1,3 +1,4 @@
+import os
 import re
 
 from sherpa_onnx import text2token
@@ -22,7 +23,8 @@ from xiaozhi.utils.file import get_model_file_path
 
 
 def get_args():
-    tokens_type = "cjkchar+bpe"
+    lexicon = get_model_file_path("en.phone")
+    tokens_type = "phone+ppinyin" if os.path.isfile(lexicon) else "cjkchar+bpe"
     tokens = get_model_file_path("tokens.txt")
     bpe_model = get_model_file_path("bpe.model")
     output = get_model_file_path("keywords.txt")
@@ -32,14 +34,16 @@ def get_args():
     return locals()
 
 
-def keyword_line(keyword, tokens, thresholds):
+def keyword_line(keyword, tokens, thresholds, phonetic=False):
     """One keywords.txt line; `#t` overrides the spotter's threshold for this word only."""
     line = "".join(tokens)
     parts = [" ".join(tokens)]
     threshold = thresholds.get(keyword)
     if threshold is not None:
         parts.append(f"#{float(threshold)}")
-    if not re.match(r"^[▁A-Z\s]+$", line):
+    if phonetic:
+        parts.append("@" + keyword.replace(" ", "_"))
+    elif not re.match(r"^[▁A-Z\s]+$", line):
         parts.append(f"@{line}")
     return " ".join(parts)
 
@@ -53,10 +57,11 @@ def main():
         tokens=args["tokens"],
         tokens_type=args["tokens_type"],
         bpe_model=args["bpe_model"],
+        lexicon=args["lexicon"] if args["tokens_type"] == "phone+ppinyin" else None,
     )
     with open(args["output"], "w", encoding="utf8") as f:
         for keyword, txt in zip(args["keywords"], encoded_texts):
-            f.write(keyword_line(keyword, txt, args["thresholds"]) + "\n")
+            f.write(keyword_line(keyword, txt, args["thresholds"], args["tokens_type"] == "phone+ppinyin") + "\n")
 
 
 if __name__ == "__main__":

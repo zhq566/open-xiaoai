@@ -13,6 +13,7 @@ import asyncio
 import json
 import random
 import re
+import secrets
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -146,6 +147,11 @@ class MusicSettings:
     replies: dict = field(default_factory=dict)
     index_path: str = "/app/logs/music-index.json"
     rescan_minutes: float = 10.0
+    backend: str = "folder"
+    songloft_url: str = ""
+    songloft_dav_plugin: str = ""
+    songloft_netease_metadata: bool = False
+    songloft_netease_live_search: bool = False
 
     @classmethod
     def from_config(cls, config):
@@ -193,6 +199,7 @@ class MusicPlayer:
         self._token = 0
         self._failures = 0
         self._base_url = None
+        self.stream_ticket = None
         self._lock = asyncio.Lock()
         self._tasks = set()
 
@@ -235,6 +242,11 @@ class MusicPlayer:
         except (KeyError, IndexError, ValueError):
             say = template
         return {"handled": True, "say": say, "end": end}
+
+    @staticmethod
+    def notice(found):
+        return {"handled": True, "say": found.notice, "end": False,
+                "kind": found.kind, "source": found.source, "playable": False}
 
     async def command(self, text, names=()):
         """{"handled", "say", "end"} for what was said; not handled: not about music."""
@@ -295,7 +307,13 @@ class MusicPlayer:
             return self._reply("resume")
         if not self.library.ready:
             return self._reply("not_ready", end=False) if intent.music else NOT_HANDLED
-        found = self.library.find(intent.query)
+        if (self.settings.backend == "songloft" and self.library.live_search
+                and intent.explicit and intent.query):
+            found = await asyncio.to_thread(self.library.resolve, intent.query)
+        else:
+            found = self.library.find(intent.query)
+        if found.notice:
+            return self.notice(found) if intent.music or found.kind != "none" else NOT_HANDLED
         weak = found.kind == "none" or (intent.strict and (found.score < 0.95 or found.missing_title))
         if weak:
             if intent.music:
@@ -318,6 +336,8 @@ class MusicPlayer:
             top = sorted(singers, key=lambda name: -singers[name])[:6]
             return self._reply("library_artists", end=False, singers=len(singers), top="、".join(top))
         found = self.library.find(intent.query)
+        if found.notice:
+            return self.notice(found)
         # "有没有梁静茹的勇气": the singer is known even if the song is not.
         weak = found.kind in ("none", "all") or (
             intent.strict and found.score < (0.85 if found.missing_title else 0.95))
@@ -336,6 +356,8 @@ class MusicPlayer:
         return self._reply("library_has_artist", end=False, artist=found.artist, count=len(found.tracks))
 
     async def play_found(self, found):
+        if found.notice:
+            return self.notice(found)
         if not found.tracks:
             return self._reply("not_found", end=False, query="")
         await self.play(found.tracks)
@@ -389,6 +411,7 @@ class MusicPlayer:
     async def stop(self):
         async with self._lock:
             self._token += 1
+            self.stream_ticket = None
             if self.playing:
                 self.position = self.elapsed()
             self.playing = False
@@ -445,7 +468,13 @@ class MusicPlayer:
         track = self.current
         base = await self._speaker_base_url()
         url = f"{base}/music/track/{track.id}.{track.ext}"
-        if offset >= 1:
+        if self.settings.backend == "songloft":
+            # The speaker may issue HEAD and several Range requests before run_shell returns.
+            ticket = secrets.token_urlsafe(24)
+            lifetime = min(24 * 3600, max(600, (track.duration or 3600) + 300))
+            self.stream_ticket = (ticket, track, self.clock() + lifetime)
+            url += f"?ticket={ticket}"
+        elif offset >= 1:
             url += f"?start={int(offset)}"
         script = SETUP + START.format(volume=self._level(), url=shlex.quote(url))
         self._token += 1
@@ -453,11 +482,17 @@ class MusicPlayer:
         try:
             result = await self.run_shell(script, 8000)
         except Exception as error:
+            self.stream_ticket = None
             self.playing = False
+            if self.settings.backend == "songloft":
+                raise MusicError("启动播放失败") from error
             raise MusicError(f"启动播放失败: {error}") from error
         match = re.search(r"pid=(\d+)", result.stdout or "")
         if not match:
+            self.stream_ticket = None
             self.playing = False
+            if self.settings.backend == "songloft":
+                raise MusicError("音箱未确认启动")
             raise MusicError(f"启动播放失败: {(result.stderr or result.stdout or '').strip()[:200]}")
         self.pid = int(match.group(1))
         self.playing = True
@@ -494,6 +529,7 @@ class MusicPlayer:
         async with self._lock:
             if token != self._token:
                 return
+            self.stream_ticket = None
             played = self.clock() - self.started_at
             self._failures = self._failures + 1 if played < QUICK_FAIL_S else 0
             HEALTH.emit("music_end", id=track.id, played=round(played, 1), failures=self._failures)

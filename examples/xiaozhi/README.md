@@ -163,6 +163,8 @@ PS：绑定设备成功后，可能需要重启应用才会生效。
 
 ### Q：怎么让小七放电脑里的音乐？
 
+已有 Songloft 曲库时也可以[直接接入家庭曲库](../../docs/songloft.md)，无需 MIoT 插件。Windows 用户可按[原生部署指南](../../docs/windows-deploy.md)一起启动桥接、Voice Gateway 和 Hermes。下面是默认的目录模式。
+
 把音乐目录挂载进桥接容器，在 `config.py` 的 `music` 里打开 `enabled`：
 
 ```shell

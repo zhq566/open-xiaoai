@@ -798,7 +798,7 @@ class SceneShortcut:
 class LLMProvider(LLMProviderBase):
     def __init__(self, config):
         self.base_url = (config.get("base_url") or config.get("url") or "http://hermes:8642/v1").rstrip("/")
-        self.api_key = config.get("api_key", "")
+        self.api_key = config.get("api_key") or os.getenv("XIAOQI_HERMES_API_KEY", "")
         self.model_name = config.get("model_name", "xiaoqi-home")
         self.temperature = config.get("temperature")
         self.max_tokens = config.get("max_tokens")

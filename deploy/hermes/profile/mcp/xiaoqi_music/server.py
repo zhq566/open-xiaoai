@@ -16,7 +16,12 @@ import urllib.request
 from urllib.parse import quote
 from typing import Any, Literal
 
-from mcp.server.mcpserver import MCPServer
+try:
+    from mcp.server.mcpserver import MCPServer
+except ModuleNotFoundError as error:
+    if error.name != "mcp.server.mcpserver":
+        raise
+    from mcp.server.fastmcp import FastMCP as MCPServer  # Python SDK v1
 
 INSTRUCTIONS = (
     "The household's own music library (Chinese pop and some English songs), played on the "
@@ -52,14 +57,16 @@ def music_artists() -> dict[str, Any]:
 
 @server.tool()
 def music_search(query: str) -> dict[str, Any]:
-    """What music_play(query) would play: kind (track, artist, all, none), the song or
-    singer found, missing_title when only the singer was found, and the first songs."""
+    """Preview a title or singer. Send only music keywords, never private context.
+    Optional Songloft order: household, synced NetEase playlists, live metadata.
+    If playable=false, relay notice instead of trying to play that result."""
     return _request(f"/music/search?q={quote(query)}")
 
 
 @server.tool()
 def music_play(query: str = "") -> dict[str, Any]:
-    """Play from the library on the speaker and keep playing that singer's songs.
+    """Play household music on the speaker. Send only music keywords; if playable=false,
+    relay `say` and do not claim playback or retry through another tool.
 
     query: a singer ("梁静茹"), a song ("勇气") or both ("梁静茹的勇气"); "" plays
     everything shuffled. Names may be homophones or traditional characters.

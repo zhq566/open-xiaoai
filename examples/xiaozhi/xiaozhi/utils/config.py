@@ -144,6 +144,8 @@ class ConfigManager:
             self._initialize_mqtt_info()
 
     def _initialize_mqtt_info(self):
+        if not self.get_config("NETWORK.OTA_URL"):
+            return  # Local WebSocket-only deployments have no OTA/MQTT service.
         try:
             mqtt_info = self._get_ota_version()
             if mqtt_info:

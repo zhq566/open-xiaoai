@@ -84,7 +84,7 @@ class Intent:
     action: str
     query: str = ""
     mode: str = ""
-    # stop: "停止播放" rather than a bare "停".
+    # stop: "停止播放" rather than a bare "停". Play: enough context for opt-in live search.
     explicit: bool = False
     # play: only if the library knows the name well ("放周杰伦", not "放假").
     strict: bool = False
@@ -134,7 +134,8 @@ def parse(text, names=()):
         if query not in _GENERIC and not _NOT_MUSIC.search(query) and not _NEXT.fullmatch(t):
             # "换个灯光" is not about music: without 歌/的 the name must be known.
             music = singer or bool(_MUSIC_WORDS.search(switch.group("rest")))
-            return Intent("play", query=query, strict=not music, music=music)
+            return Intent("play", query=query, strict=not music, music=music,
+                          explicit=music or t.startswith(("换首", "换一首")))
     if short and _NEXT.search(t):
         return Intent("next")
     if short and _PREV.search(t):
@@ -187,4 +188,4 @@ def parse(text, names=()):
     # A bare "播放狂飙" may be a show for the TV: only a song word, a singer ("梁静茹的勇气")
     # or 听 makes a miss ours to answer ("曲库里没找到"); otherwise the model gets it.
     music = qty in _SONG_QTY or singer or "的" in query or bool(_MUSIC_WORDS.search(query)) or "听" in verb
-    return Intent("play", query=query, strict=not (explicit or qty), music=music)
+    return Intent("play", query=query, strict=not (explicit or qty), music=music, explicit=explicit)

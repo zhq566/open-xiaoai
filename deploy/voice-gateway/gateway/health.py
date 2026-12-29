@@ -63,25 +63,31 @@ class AudioHealthSink:
         self.path = Path(path)
         self.max_bytes = max_bytes
         self.backups = backups
-        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=128)
-        self._started = False
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        self._thread: threading.Thread | None = None
+        self._closed = False
         self._lock = threading.Lock()
         self.errors = 0
         self.dropped = 0
 
-    def _ensure_started(self) -> None:
-        if self._started:
-            return
+    def close(self) -> None:
+        """Drain queued summaries and release the log file before returning."""
         with self._lock:
-            if self._started:
+            if self._closed:
                 return
-            self._started = True
-            threading.Thread(target=self._writer_loop, name="audio-health-writer", daemon=True).start()
+            self._closed = True
+            if self._thread is not None:
+                self._queue.put(None)
+                self._thread.join()
 
     def _writer_loop(self) -> None:
         handler: RotatingFileHandler | None = None
         while True:
             record = self._queue.get()
+            if record is None:
+                if handler is not None:
+                    handler.close()
+                return
             try:
                 if handler is None:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,7 +118,6 @@ class AudioHealthSink:
         opus_bytes_total: int,
     ) -> None:
         clean = sanitize(health_payload)
-        self._ensure_started()
         entry = {
             "schema": 1,
             "role": "backend",
@@ -127,7 +132,13 @@ class AudioHealthSink:
             "log_errors_total": self.errors,
             "log_dropped_total": self.dropped,
         }
-        try:
-            self._queue.put_nowait(entry)
-        except queue.Full:
-            self.dropped += 1
+        with self._lock:
+            if self._closed:
+                return
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._writer_loop, name="audio-health-writer", daemon=True)
+                self._thread.start()
+            try:
+                self._queue.put_nowait(entry)
+            except queue.Full:
+                self.dropped += 1

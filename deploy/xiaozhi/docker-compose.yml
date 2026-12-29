@@ -7,6 +7,7 @@ services:
       PYTHONUNBUFFERED: "1"
       OPEN_XIAOAI_HEALTH_LOG: /app/logs/audio-health.jsonl
       XIAOZHI_TTS_OUTPUT_MODE: ${XIAOZHI_TTS_OUTPUT_MODE:-sherpa}
+      SONGLOFT_TOKEN: ${SONGLOFT_TOKEN:-}
     ports:
       - "4399:4399"
       # 小七的音乐：音箱从这里拉歌，provider 和 Hermes 从这里点歌（config.py 的 music.http_port）

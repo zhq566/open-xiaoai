@@ -130,6 +130,13 @@ APP_CONFIG = {
         # 音箱用自带播放器从桥接拉歌；只在 OH2P 上验证过。
         "enabled": False,
         "library": "/music",
+        # 改成 songloft 时不扫描上述目录，音箱仍由本桥接控制，无需 MIoT。
+        # 凭据只从环境变量 SONGLOFT_TOKEN 读取。详见 docs/songloft.md。
+        "backend": "folder",
+        "songloft_url": "",  # 实例根地址（可以有部署子路径，不含 /api/v1）
+        "songloft_dav_plugin": "",  # 仅自有 WebDAV 曲库的插件入口，默认关闭
+        "songloft_netease_metadata": False,  # 索引已同步的网易云歌单元数据
+        "songloft_netease_live_search": False,  # 开启后自动包含歌单，家庭及歌单均未命中才联网查单曲信息
         # 音箱从这个端口拉歌，xiaozhi 的 provider 和 Hermes 也从这里点歌
         "http_port": 4400,
         # 音箱访问桥接的地址，如 "http://192.168.5.10:4400"；留空则用音箱连桥接时的地址

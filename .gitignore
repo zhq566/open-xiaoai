@@ -37,6 +37,8 @@ yarn-error.log*
 
 # Python
 .venv
+/deploy/windows/.runtime/
+/deploy/windows/settings.local.json
 .mypy_cache
 __pycache__
 *.egg-info

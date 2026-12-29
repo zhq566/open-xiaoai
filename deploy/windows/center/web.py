@@ -1,0 +1,128 @@
+"""Local-only API. No proxy trust, no generic shell, URL proxy, file or log reader."""
+from pathlib import Path
+import secrets
+from typing import Literal
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+import manage as m
+from . import HOST, PORT, URL
+from . import options
+from .monitor import Monitor, diagnostics, search
+from .supervisor import Supervisor, shortcut, startup
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+assets = Path(__file__).parent / 'static'
+supervisor = Supervisor()
+monitor = Monitor()
+nonce = secrets.token_urlsafe(32)
+
+
+def error(text, status=400):
+    return JSONResponse({'error': text}, status_code=status)
+
+
+@app.middleware('http')
+async def local_only(req: Request, next_handler):
+    h = req.headers
+    if (not req.client or req.client.host != HOST or h.get('host') != f'{HOST}:{PORT}' or
+            h.get('origin', URL) != URL or h.get('sec-fetch-site', 'none') not in ('none', 'same-origin')):
+        return error('仅允许从本机管理页面访问。', 403)
+    if req.method != 'GET':
+        if (req.method != 'POST' or h.get('origin') != URL or h.get('x-panel') != nonce
+                or h.get('content-type', '').split(';')[0] != 'application/json'):
+            return error('请刷新管理页面后重试。', 403)
+        if not h.get('content-length', '').isdigit() or int(h['content-length']) > 16384:
+            return error('请求过大。', 413)
+    try:
+        response = await next_handler(req)
+    except Exception:
+        return error('操作未完成，请检查服务、网络和本地配置。', 503)
+    response.headers.update({'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "default-src 'self'; media-src blob:; frame-ancestors 'none'; "
+                                   "base-uri 'none'; form-action 'none'; object-src 'none'"})
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(req, exc):
+    # FastAPI's default response includes rejected inputs, which could be credentials.
+    return error('参数无效，请检查数值范围、模型名和唤醒词。', 422)
+
+
+@app.exception_handler(options.Problem)
+async def problem(req, exc):
+    return error(str(exc))
+
+
+@app.get('/')
+def index():
+    return FileResponse(assets / 'index.html')
+
+
+@app.get('/app.js')
+def script():
+    return FileResponse(assets / 'app.js', media_type='application/javascript')
+
+
+@app.get('/style.css')
+def stylesheet():
+    return FileResponse(assets / 'style.css')
+
+
+@app.get('/api/config')
+def config():
+    return dict(options=options.public(), startup=shortcut().exists(), nonce=nonce)
+
+
+@app.get('/api/status')
+def status():
+    return dict(**monitor.snapshot(), busy=supervisor.busy, message=supervisor.message,
+                failed=supervisor.failed, attempts=supervisor.attempts,
+                pending=(m.RUN / 'pending-restart').exists(), paused=(m.RUN / 'manual-stop').exists())
+
+
+@app.get('/api/logs/{name}')
+def logs(name: Literal['hermes', 'gateway', 'bridge', 'center']):
+    return {'lines': supervisor.events if name == 'center' else diagnostics(name)}
+
+
+@app.post('/api/services/{action}')
+def control(action: Literal['start', 'stop', 'restart', 'bridge-start', 'bridge-stop', 'bridge-restart']):
+    supervisor.submit(action)
+    return {'message': '已接收操作，请等待状态更新。'}
+
+
+@app.post('/api/config')
+def save(change: options.Change):
+    if supervisor.busy:
+        raise options.Problem('请等待服务操作完成。')
+    with m.manager_lock():
+        return options.save(change)
+
+
+@app.post('/api/startup/{action}')
+def set_startup(action: Literal['on', 'off']):
+    with m.manager_lock():
+        return {'enabled': startup(action == 'on')}
+
+
+@app.post('/api/check/{kind}')
+def check(kind: Literal['songloft', 'deepseek']):
+    return {'message': options.check(kind)}
+
+
+class Query(BaseModel):
+    query: str = Field(min_length=1, max_length=100)
+
+
+@app.post('/api/search')
+def lookup(data: Query):
+    query = data.query.strip()
+    if not query or not query.isprintable():
+        raise options.Problem('请输入歌名或歌手。')
+    return search(query)

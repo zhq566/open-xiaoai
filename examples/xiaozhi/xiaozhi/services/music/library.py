@@ -114,6 +114,9 @@ class Found:
     missing_title: str = ""
     # How well the request named it (1: exactly, 0.97: a homophone).
     score: float = 0.0
+    # A provider may report an ambiguity or metadata-only match, never a queue.
+    notice: str = ""
+    source: str = ""
 
 
 class MusicLibrary:
@@ -296,6 +299,10 @@ class MusicLibrary:
         if best < MATCH:
             return best, []
         return best, [t for s, t in scored if s >= best - 0.001]
+
+    def resolve(self, query, shuffle=random.shuffle):
+        """Explicit requests may use additional sources; find() always stays offline."""
+        return self.find(query, shuffle)
 
     def find(self, query, shuffle=random.shuffle):
         """What to play for `query`: "梁静茹的勇气", "梁静茹", "勇气", "" (anything)."""

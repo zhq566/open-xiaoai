@@ -55,7 +55,7 @@ class _SherpaOnnx:
                     # One utterance wakes once, not once per stream.
                     for s in self.streams:
                         self.keyword_spotter.reset_stream(s)
-                    return result.lower()
+                    return result.lower().replace("_", " ")
 
 
 SherpaOnnx = _SherpaOnnx()

@@ -103,7 +103,8 @@ impl AppServer {
     }
 
     pub async fn run() {
-        let addr = "0.0.0.0:4399";
+        let host = std::env::var("OPEN_XIAOAI_BIND_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+        let addr = format!("{host}:4399");
         let listener = TcpListener::bind(&addr)
             .await
             .expect(format!("❌ 绑定地址失败: {}", &addr).as_str());

@@ -126,6 +126,8 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
     def _track(self, name, query, head):
+        if self.service.settings.backend == "songloft":
+            return self._songloft(name, query.get("ticket", [""])[0], head)
         track = self.service.library.by_id.get(name.split(".", 1)[0])
         if not track:
             return self.send_error(404)
@@ -166,8 +168,74 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass  # the player stopped or skipped
 
+    def _songloft(self, name, ticket, head):
+        import requests
+
+        player = self.service.player
+        library = self.service.library
+        lease = player.stream_ticket
+        if not lease or ticket != lease[0] or player.clock() >= lease[2]:
+            return self.send_error(404)
+        track = lease[1]
+        if name != f"{track.id}.{track.ext}" or library.by_id.get(track.id) != track:
+            return self.send_error(404)
+        requested = self.headers.get("Range")
+        if requested and (not RANGE.fullmatch(requested) or requested == "bytes=-" or len(requested) > 60):
+            return self.send_error(416)
+        sent = False
+        try:
+            with library.open_media(track, head, requested) as response:
+                if player.stream_ticket is not lease:
+                    return self.send_error(404)
+                status = response.status_code
+                span = response.headers.get("Content-Range", "")
+                if status == 416:
+                    self.send_response(416)
+                    if re.fullmatch(r"bytes \*/[0-9]+", span):
+                        self.send_header("Content-Range", span)
+                    self.end_headers()
+                    return
+                mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                if (status not in (200, 206) or not (mime.startswith("audio/") or mime == "application/octet-stream")
+                        or response.headers.get("Content-Encoding", "identity") != "identity"):
+                    return self.send_error(502)
+                length = response.headers.get("Content-Length")
+                if length is not None and not re.fullmatch(r"[0-9]{1,20}", length):
+                    return self.send_error(502)
+                if status == 206:
+                    match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})", span)
+                    if not match or not requested:
+                        return self.send_error(502)
+                    first, last, size = map(int, match.groups())
+                    if (byte_range(requested, size) != (first, last)
+                            or length is not None and int(length) != last - first + 1):
+                        return self.send_error(502)
+                    length = str(last - first + 1)
+                self.send_response(status)
+                self.send_header("Content-Type", CONTENT_TYPES.get(track.ext, "application/octet-stream"))
+                self.send_header("Cache-Control", "no-store")
+                if length is not None:
+                    self.send_header("Content-Length", length)
+                if status == 206 or response.headers.get("Accept-Ranges") == "bytes":
+                    self.send_header("Accept-Ranges", "bytes")
+                if status == 206:
+                    self.send_header("Content-Range", span)
+                self.end_headers()
+                sent = True
+                if not head:
+                    for chunk in response.iter_content(CHUNK):
+                        if player.stream_ticket is not lease:
+                            break
+                        self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (requests.RequestException, ValueError, TimeoutError):
+            if not sent:
+                self.send_error(502)
+            self.close_connection = True
+
 
 def serve(service, port):
-    server = MusicHTTPServer(("0.0.0.0", port), service)
+    server = MusicHTTPServer((os.getenv("OPEN_XIAOAI_BIND_HOST", "0.0.0.0"), port), service)
     threading.Thread(target=server.serve_forever, name="music-http", daemon=True).start()
     return server

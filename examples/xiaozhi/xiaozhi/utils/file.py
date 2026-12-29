@@ -2,6 +2,8 @@ import os
 
 
 def get_model_file_path(file_name: str):
+    if root := os.getenv("OPEN_XIAOAI_MODEL_DIR"):
+        return os.path.abspath(os.path.join(root, file_name))
     current_dir = os.path.dirname(os.path.abspath(__file__))
     return os.path.abspath(os.path.join(current_dir, "../models", file_name))
 

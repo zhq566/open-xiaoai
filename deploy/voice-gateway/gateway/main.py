@@ -7,7 +7,6 @@ import hmac
 import logging
 import os
 from pathlib import Path
-import resource
 import signal
 import sys
 import time
@@ -31,6 +30,10 @@ log = logging.getLogger("voice-gateway")
 
 
 def _rss_mb() -> float:
+    if sys.platform == "win32":
+        import psutil
+        return round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
+    import resource
     try:
         for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
             if line.startswith("VmRSS:"):
@@ -153,6 +156,7 @@ class VoiceGatewayApp:
         return web.json_response({"delivered": delivered, "busy": busy})
 
     async def close(self) -> None:
+        await asyncio.to_thread(self.health.close)
         await self.voiceprint.close()
 
 

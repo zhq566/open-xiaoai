@@ -24,8 +24,12 @@ class MusicService:
                  end_after_reply=None, names=()):
         self.settings = settings
         self.loop = loop
-        self.library = MusicLibrary(settings.library, settings.formats, settings.exclude_dirs,
-                                    settings.aliases, settings.index_path)
+        if settings.backend == "songloft":
+            from xiaozhi.services.music.songloft import SongloftLibrary
+            self.library = SongloftLibrary(settings)
+        else:
+            self.library = MusicLibrary(settings.library, settings.formats, settings.exclude_dirs,
+                                        settings.aliases, settings.index_path)
         self.player = MusicPlayer(self.library, shell_results(run_shell), settings, session_active)
         self.end_after_reply = end_after_reply
         self.names = tuple(names)
@@ -34,7 +38,7 @@ class MusicService:
         server.serve(self, self.settings.http_port)
         threading.Thread(target=self._scan_loop, name="music-scan", daemon=True).start()
         asyncio.run_coroutine_threadsafe(self.player.watchdog(), self.loop)
-        print(f"🎵 音乐服务已启动：曲库 {self.settings.library}，端口 {self.settings.http_port}")
+        print(f"🎵 音乐服务已启动：{self.settings.backend}，端口 {self.settings.http_port}")
 
     def _scan_loop(self):
         while True:
@@ -78,7 +82,9 @@ class MusicService:
         """Play what `query` finds ("" plays everything), for Hermes' tool."""
         if not self.library.ready:
             return {"handled": False, "error": "曲库还在整理"}
-        found = self.library.find(query)
+        found = self.library.resolve(query)
+        if found.notice:
+            return self._answered(query, self.player.notice(found))
         if found.kind == "none":
             return {**NOT_HANDLED, "error": f"曲库里没有{query}"}
 
@@ -117,15 +123,22 @@ class MusicService:
         return {**result, "status": self.player.status()}
 
     def status(self):
-        return {**self.player.status(), "library_ready": self.library.ready,
-                "library_tracks": len(self.library.tracks)}
+        status = {**self.player.status(), "library_ready": self.library.ready,
+                  "library_tracks": len(self.library.tracks)}
+        if self.settings.backend == "songloft":
+            status.update(backend="songloft", stale=self.library.stale,
+                          netease_metadata_tracks=self.library.online_count,
+                          netease_live_search=self.library.live_search)
+        return status
 
     def search(self, query, limit=10):
-        found = self.library.find(query, shuffle=lambda tracks: None)
+        found = self.library.resolve(query, shuffle=lambda tracks: None)
         return {
             "kind": found.kind, "artist": found.artist, "title": found.title,
             "missing_title": found.missing_title, "score": round(found.score, 2),
             "count": len(found.tracks),
+            **({"source": found.source} if found.source else {}),
+            **({"playable": False, "notice": found.notice} if found.notice else {}),
             "tracks": [{"title": t.title, "artist": t.artist, "album": t.album}
                        for t in found.tracks[:limit]],
         }
@@ -149,10 +162,17 @@ def start_music(config, loop, run_shell, session_active, end_after_reply, names=
     settings = MusicSettings.from_config(config)
     if not settings.enabled:
         return None
-    if not os.path.isdir(settings.library):
+    if settings.backend not in ("folder", "songloft"):
+        print("⚠️ 未知曲库类型，不启用音乐")
+        return None
+    if settings.backend == "folder" and not os.path.isdir(settings.library):
         print(f"⚠️ 没有找到音乐目录 {settings.library}，不启用音乐")
         return None
-    service = MusicService(settings, loop, run_shell, session_active, end_after_reply, names)
+    try:
+        service = MusicService(settings, loop, run_shell, session_active, end_after_reply, names)
+    except ValueError:
+        print("⚠️ 请检查音乐后端地址、自有 WebDAV 来源和 SONGLOFT_TOKEN，不启用音乐")
+        return None
     set_music(service)
     service.start()
     return service

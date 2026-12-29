@@ -1,0 +1,15 @@
+{
+  "speaker_lan": false,
+  "speaker_base_url": "",
+  "model": "deepseek-flash",
+  "asr_threads": 2,
+  "vad_threshold": 0.1,
+  "wake_timeout": 20,
+  "keywords": [],
+  "output": "native_xiaomi",
+  "auto_recover": false,
+  "songloft": true,
+  "netease_metadata": true,
+  "netease_live_search": false,
+  "hermes_exe": ""
+}
