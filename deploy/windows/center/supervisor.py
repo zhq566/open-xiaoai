@@ -8,6 +8,7 @@ import time
 
 import manage as m
 import songloft_host as local
+import speaker_network as network
 from .options import Problem
 
 
@@ -107,15 +108,13 @@ class Supervisor:
                             m.run_action('bridge-start', prerequisite=False)
                         else:
                             # A fresh Hermes key requires the gateway to restart with it.
-                            if active:
-                                m.stop(list(m.PORTS))
-                            m.run_action('start', prerequisite=False)
+                            m.run_action('restart' if active else 'start', prerequisite=False)
                 else:
                     m.run_action(action, prerequisite=False)
                     self.attempts = 0
                 self.armed = not action.endswith('stop')
                 self.notify('操作完成：' + action)
-        except (Problem, local.StartupError) as exc:
+        except (Problem, local.StartupError, network.NetworkError) as exc:
             self.notify(str(exc), True)
         except Exception as exc:
             message = str(exc)

@@ -1,5 +1,6 @@
 {
   "speaker_lan": false,
+  "speaker_ip": "",
   "speaker_base_url": "",
   "voice_mode": "local",
   "voice_ws": "",

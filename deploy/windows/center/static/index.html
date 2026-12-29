@@ -29,7 +29,7 @@
     <main class="wrap">
       <nav aria-label="主导航">
         <button data-tab="overview" class="active">运行概览</button><button data-tab="music">音乐测试</button
-        ><button data-tab="settings">配置管理</button><button data-tab="logs">运行日志</button>
+        ><button data-tab="network">音箱接入</button><button data-tab="settings">配置管理</button><button data-tab="logs">运行日志</button>
       </nav>
       <div id="pending" class="banner" hidden>配置已保存。请在空闲时全部重启，使服务加载新的配置。</div>
       <section id="overview">
@@ -107,6 +107,40 @@
             <p id="song-recovery"></p>
           </article>
         </div>
+      </section>
+      <section id="network" hidden>
+        <div class="title">
+          <div><h1>音箱接入</h1><p id="net-live">正在检查桥接…</p></div>
+          <button id="net-reload">重新读取网卡</button>
+        </div>
+        <div class="split">
+          <article>
+            <h2>1 · 选择家庭网络</h2>
+            <label class="toggle">启用局域网接入<input id="net-enable" type="checkbox" role="switch" /></label>
+            <label>电脑网卡与 IPv4<select id="net-host"></select></label>
+            <label>音箱 IPv4<input id="net-speaker" placeholder="从路由器设备列表中查看" maxlength="15" autocomplete="off" /></label>
+            <p>请选择专用家庭网络，不要选 VMware、VPN 等虚拟网卡。建议在路由器为电脑和音箱保留 IP。</p>
+            <div class="net-address"><small>音箱连接地址 · 写入音箱的 server.txt</small><strong id="net-ws">—</strong>
+              <button id="net-copy" class="link">复制连接地址</button></div>
+            <div class="net-address"><small>家庭音乐地址 · 自动生成</small><strong id="net-media">—</strong></div>
+          </article>
+          <article>
+            <h2>2 · 检查 Windows 防火墙</h2>
+            <p id="net-scope"></p>
+            <div class="buttons"><button id="net-check">检查配置</button><button id="net-apply">配置 / 修复防火墙</button></div>
+            <p id="net-feedback" role="status" aria-live="polite"></p>
+            <ul id="net-diagnostics"></ul>
+            <p>仅配置或移除规则时申请管理员权限。修复前请先停止桥接。不会关闭防火墙或开放管理中心。</p>
+            <button id="net-remove" class="warn">移除本项目规则</button>
+            <p>先关闭接入并保存，再停止或全部重启语音服务。手工规则不会移除。</p>
+          </article>
+        </div>
+        <article>
+          <h2>3 · 保存并接入音箱</h2>
+          <p>保存时重新检查规则，不自动重启。回到运行概览，首次点「全部启动」，变更配置后点「全部重启」。让音箱客户端连接上面的地址。</p>
+          <div class="buttons"><button id="net-save" class="primary">保存接入设置</button><button data-tab="overview">返回运行概览</button></div>
+          <p id="net-result" role="status" aria-live="polite"></p>
+        </article>
       </section>
       <section id="music" hidden>
         <div class="title">

@@ -103,6 +103,10 @@ function render(data) {
     '全部停止不会关闭管理中心或 Songloft。';
   $('speaker').textContent = peer ? '有连接' : '未连接';
   $('peer').textContent = peer ? `${peer} · 已观察 ${duration(data.connected)}` : '4399 · 无音箱 TCP 连接';
+  if (tab === 'network') {
+    const bridge = rows.find((row) => row.name === 'bridge');
+    $('net-live').textContent = `桥接：${states[bridge.state]} · ${$('peer').textContent}`;
+  }
   $('tracks').textContent = m.library_tracks ?? '—';
   $('online').textContent = m.netease_metadata_tracks ?? '—';
   $('live').textContent = m.netease_live_search ? '实时检索已开启' : '实时检索未开启';
@@ -216,8 +220,115 @@ function show(page) {
   all('section').forEach((s) => (s.hidden = s.id !== page));
   all('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === page));
   if (page === 'logs') logs().catch((e) => notify(e.message, true));
+  if (page === 'network' && !netBusy) speakerAction('read');
   window.scrollTo(0, 0);
 }
+let netBusy = false, network;
+const netHost = $('net-host'), netSpeaker = $('net-speaker'), netEnable = $('net-enable');
+function netMessage(text, bad = false, save = false) {
+  const target = save ? $('net-result') : $('net-feedback');
+  $('net-result').textContent = $('net-feedback').textContent = '';
+  target.textContent = text;
+  target.classList.toggle('bad', bad);
+}
+function networkPreview() {
+  const ip = netHost.value;
+  $('net-ws').textContent = ip ? `ws://${ip}:4399` : '请选择网卡';
+  $('net-media').textContent = !network?.music ? '音乐未启用' : ip ? `http://${ip}:4400` : '请选择网卡';
+  $('net-scope').textContent = `仅允许指定音箱访问 TCP ${network?.music ? '4399、4400' : '4399'}。检查结果不代表已通过音箱实际连接。`;
+  $('net-diagnostics').replaceChildren();
+  netMessage('');
+  networkButtons();
+}
+function networkButtons() {
+  for (const b of all('#network button:not([data-tab]), #network input, #network select'))
+    b.disabled = netBusy || (!network && b.id !== 'net-reload');
+  if (!network || netBusy) return;
+  const incomplete = !netHost.value || !netSpeaker.value.trim();
+  $('net-copy').disabled = !netHost.value;
+  $('net-check').disabled = incomplete;
+  $('net-apply').disabled = incomplete || !netEnable.checked;
+  $('net-save').disabled = netEnable.checked && incomplete;
+  $('net-remove').disabled = netEnable.checked || network.enabled;
+}
+function renderNetwork(report, live) {
+  const {allow, guard} = report;
+  const list = $('net-diagnostics');
+  list.replaceChildren();
+  function line(ok, text) {
+    list.append(element('li', (ok ? '通过 · ' : '注意 · ') + text, ok ? 'passed' : 'bad'));
+  }
+  line(report.policy, report.private ? '专用网络与防火墙策略' : '当前网卡不是专用网络');
+  line(allow.program && guard.program, 'Bridge 实际程序路径');
+  line(allow.ports && guard.ports, network.music ? 'TCP 4399、4400' : 'TCP 4399');
+  line(allow.scope && guard.scope, '仅指定网卡、电脑和音箱 IP');
+  line(allow.active && guard.active, '放行与阻止规则已生效');
+  if (report.legacy) list.append(element('li', '检测到旧版手工规则，仅检查，不接管。'));
+  if (report.collision) line(false, '规则名称冲突，请人工核对。');
+  line(live.lan, live.lan ? '4399 正在局域网监听' : !live.running ? '桥接未启动' : live.loopback ? '仅本机监听' : '4399 未就绪');
+  if (network.music) line(live.music, live.music ? '4400 正在局域网监听' : '音乐端口未对外监听');
+  const match = live.peer === netSpeaker.value.trim();
+  line(match, match ? '指定音箱已连接' : live.peer ? '当前连接来自其他地址' : '音箱尚未连接，请检查客户端和目标地址');
+}
+async function speakerAction(action) {
+  if (netBusy || !nonce) return;
+  const host = netHost.value, speaker = netSpeaker.value.trim();
+  if (action === 'apply' && !confirm(`只允许 ${speaker} 访问 ${host} 的 TCP ${network.music ? '4399、4400' : '4399'}，并阻止其他远端访问这些桥接端口。确认申请管理员授权？`)) return;
+  if (action === 'remove' && !confirm('仅移除本项目托管的两条音箱规则，不删除手工规则。确认申请管理员授权？')) return;
+  netBusy = true;
+  networkButtons();
+  const saving = ['enable', 'disable'].includes(action);
+  netMessage(['apply', 'remove'].includes(action) ? '正在检查规则，请留意 Windows 授权和确认窗口…' : '正在读取和检查…', false, saving);
+  try {
+    if (action === 'read') {
+      network = await api('network');
+      netHost.replaceChildren();
+      const preferred = network.cards.filter((c) => !c.virtual);
+      const selected = network.host || (preferred.length === 1 ? preferred[0].ip : '');
+      netHost.add(new Option('请选择音箱所在的家庭网卡', ''));
+      for (const c of network.cards)
+        netHost.add(new Option(`${c.name} · ${c.ip}/${c.prefix}${c.virtual ? '（虚拟网卡）' : ''}`, c.ip));
+      netHost.value = network.cards.some((c) => c.ip === selected) ? selected : '';
+      netSpeaker.value = network.speaker;
+      netEnable.checked = network.enabled;
+      networkPreview();
+      if (!netHost.value) netMessage('请选择家庭网卡，原地址可能已变化。', true);
+      else if (!network.enabled) netMessage('当前仅本机使用。接入真机时打开开关并填写音箱 IP。');
+      await poll();
+      return;
+    }
+    $('net-diagnostics').replaceChildren();
+    const data = await api('network/' + action, {host, speaker, music: network.music}, 180000);
+    if (data.rules) {
+      renderNetwork(data.rules, data.live);
+      netMessage(data.rules.ok ? '防火墙规则检查通过。接入设置需另行保存。' : '规则未通过检查，请核对上方项目。', !data.rules.ok);
+    } else if (data.removed) {
+      netMessage('本项目托管规则已移除或不存在。手工规则未改动。');
+    } else {
+      network.enabled = action === 'enable';
+      netMessage(data.changed ? '已保存。请回到运行概览，全部启动或全部重启。' : '设置没有变化。', false, true);
+      await poll();
+    }
+  } catch (err) {
+    if (action === 'read') network = null;
+    netMessage(err.message, true, saving);
+  } finally {
+    netBusy = false;
+    networkButtons();
+  }
+}
+for (const el of [netHost, netSpeaker, netEnable]) el.oninput = networkPreview;
+for (const [id, action] of Object.entries({reload: 'read', check: 'check', apply: 'apply', remove: 'remove'}))
+  $('net-' + id).onclick = () => speakerAction(action);
+$('net-save').onclick = () => speakerAction(netEnable.checked ? 'enable' : 'disable');
+$('net-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('net-ws').textContent);
+    netMessage('连接地址已复制，请写入音箱客户端配置。');
+  } catch {
+    netMessage('浏览器未允许复制，请手动选择连接地址。', true);
+  }
+};
 function wakeWords() {
   return all('#wake-words input').map((x) => x.value.trim().toLowerCase().replace(/\s+/g, ' '));
 }

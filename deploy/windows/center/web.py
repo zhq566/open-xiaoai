@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 import manage as m
 from . import HOST, PORT, URL
 from . import options
+import speaker_network as network
 from .monitor import Monitor, diagnostics, search
 from .supervisor import Supervisor, shortcut, startup
 
@@ -51,11 +52,14 @@ async def local_only(req: Request, next_handler):
 @app.exception_handler(RequestValidationError)
 async def invalid(req, exc):
     # FastAPI's default response includes rejected inputs, which could be credentials.
+    if req.url.path.startswith('/api/network/'):
+        return error('请检查音箱接入操作和 IPv4 地址。', 422)
     if any('keywords' in issue['loc'] for issue in exc.errors()):
         return error('请保留 1–16 个唤醒词，每个 2–24 个字符，仅限中文、英文和空格。', 422)
     return error('请检查小智地址、设备 ID、模型及语音参数。公网请使用 WSS / HTTPS。', 422)
 
 
+@app.exception_handler(network.NetworkError)
 @app.exception_handler(options.Problem)
 async def problem(req, exc):
     return error(str(exc))
@@ -106,6 +110,28 @@ def save(change: options.Change):
         raise options.Problem('请等待服务操作完成。')
     with m.manager_lock():
         return options.save(change)
+
+
+class NetworkChange(BaseModel, extra='forbid', strict=True):
+    host: str = Field(default='', max_length=15)
+    speaker: str = Field(default='', max_length=15)
+    music: bool
+
+
+@app.get('/api/network')
+def network_state():
+    return network.current()
+
+
+@app.post('/api/network/{action}')
+def network_action(action: Literal['check', 'apply', 'enable', 'disable', 'remove'], change: NetworkChange):
+    if not supervisor.lock.acquire(blocking=False):
+        raise options.Problem('请等待服务操作完成。')
+    try:
+        with m.manager_lock():
+            return network.operate(action, **change.model_dump())
+    finally:
+        supervisor.lock.release()
 
 
 @app.post('/api/songloft/pick-script')

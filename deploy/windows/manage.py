@@ -349,6 +349,8 @@ def run_action(action, *, prerequisite=True):
     if action in ('start', 'restart', 'bridge-start', 'bridge-restart'):
         cfg = settings()
         voice_route.endpoints(cfg)
+        import speaker_network
+        speaker_network.preflight(cfg)
         if prerequisite:
             import songloft_host
             songloft_host.ensure(cfg, DEPLOY, RUN)

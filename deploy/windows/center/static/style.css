@@ -466,6 +466,32 @@ footer {
     sans-serif;
   letter-spacing: 1px;
 }
+#network .buttons {
+  flex-wrap: wrap;
+  margin: 14px 0;
+}
+#network select {
+  min-width: 0;
+  max-width: 100%;
+}
+.net-address {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.net-address strong {
+  display: block;
+  margin: 6px 0;
+  font-variant-numeric: tabular-nums;
+}
+#net-feedback:not(.bad), #net-result:not(.bad), #net-diagnostics .passed {
+  color: var(--green);
+}
+#net-diagnostics {
+  padding-left: 20px;
+  line-height: 1.9;
+  font-size: 14px;
+}
 [hidden] {
   display: none !important;
 }
@@ -503,7 +529,12 @@ footer {
     margin: 6px 0 15px;
   }
   nav button {
-    font-size: 13px;
+    font-size: clamp(11px, 3.3vw, 13px);
+    padding-inline: 1px;
+    white-space: nowrap;
+  }
+  nav {
+    overflow-x: auto;
   }
   .buttons {
     width: 100%;
