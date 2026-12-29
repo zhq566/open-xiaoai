@@ -96,6 +96,7 @@ function render(data) {
       : data.voice_connected && data.running_mode === data.voice_mode
         ? '小智已连接'
         : '小智未连接';
+  $('model-warning').hidden = !(local && data.model_missing && !data.pending);
   $('mode-note').textContent =
     (local
       ? 'Hermes 与网关配套启停，桥接可单独操作。'
@@ -109,7 +110,9 @@ function render(data) {
   }
   $('tracks').textContent = m.library_tracks ?? '—';
   $('online').textContent = m.netease_metadata_tracks ?? '—';
-  $('live').textContent = m.netease_live_search ? '实时检索已开启' : '实时检索未开启';
+  $('live').textContent = m.netease_speaker_cast
+    ? '实时检索 · 已启用音箱投放'
+    : m.netease_live_search ? '实时检索已开启' : '实时检索未开启';
   $('library').textContent = m.stale ? '索引已过期' : m.library_ready ? '索引已就绪' : '等待曲库连接';
   $('queue').textContent = m.library_ready
     ? `音箱队列 ${m.queue_length} 首 · ${m.playing ? '正在播放' : '未播放'}`
@@ -191,15 +194,85 @@ function render(data) {
   $('sync').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
   $('dot').className = 'ok';
 }
-async function logs() {
-  const name = $('logname').value;
-  const data = await api('logs/' + name);
-  if (name !== $('logname').value) return;
-  const view = $('events');
+function logView(id, text) {
+  const view = $(id);
   const follow = view.scrollTop + view.clientHeight >= view.scrollHeight - 30;
-  view.textContent = data.lines.map(translate).join('\n') || '暂无可展示事件';
+  if (view.textContent !== text) view.textContent = text;
   if (follow) view.scrollTop = view.scrollHeight;
 }
+async function logs() {
+  const name = $('logname').value;
+  $('wake-panel').hidden = name !== 'bridge';
+  const data = await api('logs/' + name);
+  if (name !== $('logname').value || tab !== 'logs') return;
+  if (name === 'bridge') {
+    $('audio-level').textContent = data.audio || '请重载管理中心后查看音频统计';
+    logView('wake-events', (data.timeline || []).join('\n') || '等待桥接启动');
+  }
+  logView('events', data.lines.map(translate).join('\n') || '暂无可展示事件');
+}
+let live = null;
+function endLive(message = '诊断已关闭，页面内容已清空。') {
+  const old = live;
+  live = null;
+  if (old) {
+    clearInterval(old.timer);
+    if (old.ticket) api('diagnostics/stop', { ticket: old.ticket }).catch(() => {});
+  }
+  $('live-panel').classList.remove('active');
+  $('live-start').disabled = $('live-duration').disabled = false;
+  $('live-stop').hidden = $('live-text').hidden = true;
+  $('live-text').textContent = $('live-address').textContent = '';
+  $('live-status').textContent = message;
+}
+async function tickLive(session) {
+  if (session !== live) return;
+  const remaining = Math.ceil((session.until - Date.now()) / 1000);
+  if (remaining <= 0 || document.hidden || tab !== 'logs') return endLive();
+  $('live-status').textContent = `剩余 ${remaining} 秒 · 仅当前标签页。带「约」的时间为页面读取时间。`;
+  if (session.busy) return;
+  session.busy = true;
+  try {
+    const data = await api('diagnostics/read', { ticket: session.ticket }, 5000);
+    if (live !== session) return;
+    if (!data.remaining || Date.now() >= session.until || document.hidden) return endLive();
+    session.until = Math.min(session.until, Date.now() + data.remaining * 1000);
+    $('live-address').textContent = `电脑：${data.host || '未配置'} · 音箱：${data.peer || '未连接'}`;
+    session.lines = session.lines.concat(data.lines).slice(-40);
+    logView('live-text', session.lines.join('\n') || '等待新的唤醒、识别或回答…');
+  } catch {
+    if (live === session) endLive('读取中断，已清空诊断内容。');
+  } finally {
+    session.busy = false;
+  }
+}
+$('live-start').onclick = async () => {
+  if (live || !nonce || tab !== 'logs' || document.hidden) return;
+  if (!confirm('确认在本标签页限时显示新的语音识别和回答片段？请先告知在场人员，避免分享屏幕或说出敏感内容。')) return;
+  const seconds = Number($('live-duration').value);
+  const session = { until: Date.now() + seconds * 1000, lines: [] };
+  live = session;
+  $('live-start').disabled = $('live-duration').disabled = true;
+  $('live-stop').hidden = false;
+  $('live-status').textContent = '正在开启诊断…';
+  try {
+    const data = await api('diagnostics/start', { seconds });
+    if (live !== session) {
+      api('diagnostics/stop', { ticket: data.ticket }).catch(() => {});
+      return;
+    }
+    session.ticket = data.ticket;
+    $('live-panel').classList.add('active');
+    $('live-text').hidden = false;
+    session.timer = setInterval(() => tickLive(session), 1000);
+    tickLive(session);
+  } catch (err) {
+    if (session === live) endLive(err.message);
+  }
+};
+$('live-stop').onclick = () => endLive();
+document.addEventListener('visibilitychange', () => { if (live && document.hidden) endLive(); });
+window.addEventListener('pagehide', () => { if (live) endLive(); });
 async function poll() {
   if (polling) return;
   polling = true;
@@ -216,6 +289,7 @@ async function poll() {
   }
 }
 function show(page) {
+  if (live && page !== 'logs') endLive();
   tab = page;
   all('section').forEach((s) => (s.hidden = s.id !== page));
   all('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === page));
@@ -396,11 +470,23 @@ fields.voice_mode.onchange = () => {
   fields.voice_token.value = '';
   fields.clear_voice_token.checked = false;
   voiceFields();
+  syncSongOptions();
 };
 fields.voice_ws.oninput = fields.clear_voice_token.onchange = () => {
   fields.voice_token.value = '';
   voiceFields();
 };
+let modelRevision = 0;
+let keyCleared = false;
+function resetModelCheck() {
+  modelRevision++;
+  $('settings-hermes').querySelector('.check-result').textContent = '';
+}
+function clearModelKey() {
+  if (fields.key.value) keyCleared = true;
+  fields.key.value = '';
+  modelFields();
+}
 function modelFields() {
   const custom = fields.model_provider.value === 'openai_compatible';
   $('custom-model').hidden = !custom;
@@ -409,30 +495,39 @@ function modelFields() {
   const same =
     fields.model_provider.value === config.model_provider &&
     (!custom || fields.model_base_url.value.trim().replace(/\/+$/, '') === config.model_base_url);
-  fields.key.placeholder = same && config.has_key ? '已配置 · 留空保留' : '输入当前服务的密钥';
-  $('key-hint').textContent = custom
-    ? '首次配置或更换地址须重填密钥。本机免密服务可留空，不会沿用其他地址的密钥。'
-    : '使用独立的 DeepSeek 密钥，留空保留已保存的值。';
+  const stored = same && config.has_key;
+  fields.key.placeholder = stored ? '已配置 · 留空保留' : '输入当前服务的密钥';
+  const hint = stored
+    ? '当前服务已有密钥，留空使用已保存的密钥。'
+    : custom
+      ? '请填写当前地址的密钥，本机免密服务可留空。'
+      : '请填写 DeepSeek 官方密钥。';
+  $('key-hint').textContent = fields.key.value.trim()
+    ? '已输入新密钥，尚未保存。验证将使用本次输入。'
+    : (keyCleared ? '服务类型或地址已更改，已清空刚输入的密钥。' : '') + hint;
 }
-for (const name of ['model_provider', 'model_base_url', 'model', 'key', 'url', 'token']) {
+for (const name of ['url', 'token']) {
   fields[name].addEventListener('input', () => {
-    fields[name].closest('article').querySelector('.check-result').textContent = '';
+    for (const el of fields[name].closest('article').querySelectorAll('.check-result')) el.textContent = '';
+    if (name === 'url') syncSongOptions();
   });
 }
+$('settings-hermes').addEventListener('input', resetModelCheck);
+fields.voice_mode.addEventListener('change', resetModelCheck);
+fields.key.oninput = () => {
+  keyCleared = false;
+  modelFields();
+};
 fields.model_provider.onchange = () => {
-  fields.key.value = '';
   fields.model.value =
     fields.model_provider.value === config.model_provider
       ? config.model
       : fields.model_provider.value === 'deepseek'
         ? 'deepseek-flash'
         : '';
-  modelFields();
+  clearModelKey();
 };
-fields.model_base_url.oninput = () => {
-  fields.key.value = '';
-  modelFields();
-};
+fields.model_base_url.oninput = clearModelKey;
 $('pick-script').onclick = async () => {
   const button = $('pick-script'),
     result = $('pick-result');
@@ -459,6 +554,10 @@ $('pick-script').onclick = async () => {
   }
 };
 function syncSongOptions() {
+  const cast = fields.netease_speaker_cast;
+  cast.disabled = !fields.songloft.checked || !fields.netease_live_search.checked ||
+    fields.voice_mode.value !== 'local' || fields.url.value.trim().replace(/\/+$/, '') !== config.url;
+  if (cast.disabled) cast.checked = false;
   const linked = fields.songloft_autostart;
   linked.disabled = !fields.songloft.checked || (!config?.songloft_script && !scriptChoice);
   if (!fields.songloft.checked) linked.checked = false;
@@ -467,6 +566,8 @@ function syncSongOptions() {
 }
 fields.songloft.onchange = fields.songloft_autostart.onchange = syncSongOptions;
 function loadFields(values) {
+  resetModelCheck();
+  keyCleared = false;
   config = values;
   for (const input of [...fields].filter((x) => x.name)) {
     const k = input.name;
@@ -474,6 +575,8 @@ function loadFields(values) {
       input.value = '';
       input.placeholder = config['has_' + k] ? '已配置 · 留空保留' : '未配置';
     } else if (input.type === 'checkbox') input.checked = config[k];
+    else if (k === 'title_corrections')
+      input.value = Object.entries(config[k] || {}).map(([a, b]) => `${a}=${b}`).join('\n');
     else input.value = k === 'exit_words' ? config[k].join('\n') : (config[k] ?? '');
   }
   renderWords(config.keywords.length ? config.keywords : config.word_defaults.keywords);
@@ -528,6 +631,15 @@ $('options').onsubmit = async (event) => {
                 .filter(Boolean)
             : input.value.trim();
   }
+  const pairs = Object.create(null);
+  for (const row of body.title_corrections.split('\n')) {
+    if (!row.trim()) continue;
+    const parts = row.split(/[=＝]/).map((v) => v.trim());
+    if (parts.length !== 2 || !parts[0] || !parts[1] || parts[0] in pairs)
+      return notify('纠错词典每行填写“误识别=正确歌名”，不要重复。', true);
+    pairs[parts[0]] = parts[1];
+  }
+  body.title_corrections = pairs;
   if (body.voice_mode !== 'custom') {
     for (const k of ['voice_ws', 'voice_ota', 'voice_device', 'voice_token', 'clear_voice_token'])
       delete body[k];
@@ -558,9 +670,11 @@ $('options').onsubmit = async (event) => {
 };
 fields.netease_live_search.onchange = () => {
   if (fields.netease_live_search.checked) fields.netease_metadata.checked = true;
+  syncSongOptions();
 };
 fields.netease_metadata.onchange = () => {
   if (!fields.netease_metadata.checked) fields.netease_live_search.checked = false;
+  syncSongOptions();
 };
 $('startup').onchange = async (e) => {
   const input = e.target,
@@ -622,11 +736,32 @@ document.addEventListener('click', async (e) => {
       result.textContent = '请先保存语音服务设置后再测试。';
       return;
     }
-    result.textContent = '正在验证已保存的配置…';
+    if (check === 'speaker' && (fields.url.value.trim().replace(/\/+$/, '') !== config.url || fields.token.value)) {
+      result.textContent = '请先保存新的 Songloft 地址和令牌，再检查投放音箱。';
+      return;
+    }
+    const isModel = check === 'model';
+    const revision = modelRevision;
+    const body = {};
+    if (isModel) {
+      if (fields.voice_mode.value !== 'local') return;
+      body.model_provider = fields.model_provider.value;
+      body.model_base_url = fields.model_base_url.disabled ? '' : fields.model_base_url.value.trim();
+      body.model = fields.model.value.trim();
+      body.key = fields.key.value.trim();
+      if (!body.model || (body.model_provider === 'openai_compatible' && !body.model_base_url)) {
+        result.textContent = '请先填写模型 ID 和所需的 API 基础地址。';
+        result.classList.add('bad');
+        return;
+      }
+    }
+    result.textContent = isModel ? '正在查询当前服务的模型列表…' : '正在验证已保存的配置…';
     b.disabled = true;
     try {
-      result.textContent = (await api('check/' + check, {})).message;
+      const reply = await api(isModel ? 'check/model/current' : 'check/' + check, body);
+      if (!isModel || revision === modelRevision) result.textContent = reply.message;
     } catch (err) {
+      if (isModel && revision !== modelRevision) return;
       result.textContent = err.message;
       result.classList.add('bad');
     } finally {
@@ -634,6 +769,18 @@ document.addEventListener('click', async (e) => {
     }
   }
 });
+$('stop-music').onclick = async () => {
+  const button = $('stop-music');
+  button.disabled = true;
+  try {
+    $('stop-result').textContent = (await api('music/stop', {})).message;
+    await poll();
+  } catch (err) {
+    $('stop-result').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+};
 $('search').onsubmit = async (e) => {
   e.preventDefault();
   const button = $('search').querySelector('button');
@@ -648,12 +795,29 @@ $('search').onsubmit = async (e) => {
       netease: '已同步歌单',
       netease_live: '网易云实时搜索',
     };
-    out.replaceChildren(
-      element(
-        'b',
-        `${sources[data.source] || (data.count ? '家庭曲库' : '没有匹配')} · ${data.count || 0} 条`,
-      ),
-    );
+    const status = {
+      ambiguous: '候选不唯一',
+      unsupported: '曲目格式不支持',
+      unavailable: '搜索服务不可用',
+      none: data.notice ? '检索未完成' : '没有匹配',
+    }[data.kind];
+    const source = sources[data.source] || '家庭曲库';
+    const heading = status
+      ? (data.source ? `${source} · ${status}` : status)
+      : `${source} · ${data.count || 0} 条`;
+    out.replaceChildren(element('b', heading));
+    if (data.correction) out.append(element('p', `${data.correction}：${data.corrected_query}`));
+    if (data.method) out.append(element('p', '匹配方式：' + data.method));
+    if (data.base_title && data.tracks?.length === 1) {
+      out.append(element('p', `基础歌名：${data.base_title} · ${data.version}`));
+      out.append(element('p', `曲库标签：${data.tracks[0].title}（标签不代表已核实录音版本）`));
+    }
+    if (data.stages?.length) {
+      const chain = element('ol', '', 'music-trace');
+      for (const step of data.stages) chain.append(element('li', step));
+      if (data.stages.length < 3) chain.append(element('li', '已结束检索，后续来源未查询。'));
+      out.append(chain);
+    }
     if (data.notice) out.append(element('p', data.notice));
     for (const track of data.tracks)
       out.append(element('div', [track.title, track.artist, track.album].filter(Boolean).join(' · ')));

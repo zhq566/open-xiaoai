@@ -38,6 +38,76 @@ class SessionExitTests(unittest.IsolatedAsyncioTestCase):
         self.stack.enter_context(patch.dict(event_module.APP_CONFIG["vad"], {"tts_end_guard_ms": 0}))
         self.stack.enter_context(patch.dict(event_module.APP_CONFIG["wakeup"], {"timeout": 0.01, "exit_guard_ms": 0}))
 
+    async def test_wake_greeting_is_only_hello(self):
+        from config import before_wakeup
+        speaker = SimpleNamespace(play=AsyncMock(return_value=True), abort_xiaoai=AsyncMock())
+        for source, text in [('kws', '天猫精灵'), ('xiaoai', '召唤小智')]:
+            with patch('config.asyncio.sleep', new_callable=AsyncMock):
+                self.assertTrue(await before_wakeup(speaker, text, source))
+            speaker.play.assert_awaited_once_with(text='你好主人')
+            speaker.play.reset_mock()
+
+    async def test_local_silence_noise_and_empty_asr_exit_quietly(self):
+        proto = self.xiaozhi.protocol
+        proto.send_start_listening = AsyncMock()
+        proto.send_stop_listening = AsyncMock()
+        self.speaker = SimpleNamespace(play=AsyncMock())
+        goodbye = AsyncMock()
+        for steps in ([('timeout', None)], [(Step.on_speech, b'noise'), ('timeout', None)],
+                      [(Step.on_speech, b'noise'), (Step.on_silence, None), ('timeout', None)]):
+            self.manager.current_step = Step.on_wakeup
+            with (patch.dict(event_module.APP_CONFIG['wakeup'], {'local_gateway': True, 'after_wakeup': goodbye}),
+                  patch('xiaozhi.event.get_speaker', return_value=self.speaker),
+                  patch('xiaozhi.event.get_audio_codec', return_value=Mock()),
+                  patch('xiaozhi.event.set_speech_frames'), patch.object(self.manager, '_begin_session') as begin,
+                  patch.object(self.manager, 'wait_next_step', side_effect=steps)):
+                await self.manager._EventManager__start_session(self.manager.session_id, Step.on_wakeup)
+                begin.assert_not_called()
+                self.assertEqual(self.manager.current_step, Step.idle)
+                self.assertFalse(self.kws.paused)
+        goodbye.assert_not_awaited()
+        self.speaker.play.assert_not_awaited()
+        proto.send_stop_listening.assert_awaited_once()
+
+    async def test_playback_noise_aborts_without_sending_asr_stop(self):
+        player = SimpleNamespace(settings=SimpleNamespace(voice_recovery=True), playing=True, awaiting=lambda: False)
+        music = SimpleNamespace(player=player, on_session_end=AsyncMock())
+        proto = self.xiaozhi.protocol
+        proto.send_start_listening = AsyncMock()
+        proto.send_stop_listening = AsyncMock()
+        with (patch('xiaozhi.event.get_music', return_value=music), patch('xiaozhi.event.get_audio_codec', return_value=Mock()),
+              patch('xiaozhi.event.set_speech_frames'), patch.object(self.manager, 'wait_next_step',
+              side_effect=[(Step.on_speech, b'noise'), ('timeout', None)])):
+            await self.manager._EventManager__start_session(self.manager.session_id, Step.on_wakeup)
+            proto.send_stop_listening.assert_not_awaited()
+            self.assertEqual(self.manager.current_step, Step.idle)
+            self.assertFalse(self.kws.paused)
+
+    async def test_music_wake_preserves_command_and_skips_greeting(self):
+        player = SimpleNamespace(settings=SimpleNamespace(voice_recovery=True), playing=True, awaiting=lambda: False)
+        music = SimpleNamespace(player=player, on_wake=AsyncMock(), on_session_end=AsyncMock())
+        self.xiaozhi.ignore_tts_until_stt = Mock()
+        with patch('xiaozhi.event.get_music', return_value=music), patch.object(self.manager, 'start_session'), \
+                patch.dict(event_module.APP_CONFIG['wakeup'], {'before_wakeup': AsyncMock()}):
+            await self.manager.wakeup('天猫精灵', 'kws', 20000)
+            self.assertEqual(self.manager.current_step, Step.on_music_wake)
+            music.on_wake.assert_awaited_once()
+            event_module.APP_CONFIG['wakeup']['before_wakeup'].assert_not_awaited()
+            await self.manager._EventManager__start_session(self.manager.session_id, Step.on_music_wake)
+            self.vad.resume.assert_called_once_with('speech', since=18400)
+            self.assertEqual(self.manager.current_step, Step.idle)
+
+    async def test_playback_does_not_keep_listening_after_reply(self):
+        player = SimpleNamespace(settings=SimpleNamespace(voice_recovery=True), playing=True, awaiting=lambda: False)
+        music = SimpleNamespace(player=player, on_session_end=AsyncMock())
+        with patch('xiaozhi.event.get_music', return_value=music):
+            await self.run_timeout()
+            self.assertEqual(self.manager.current_step, Step.idle)
+            self.vad.resume.assert_not_called()
+            player.awaiting = lambda: True
+            await self.run_timeout()
+            self.vad.resume.assert_called_once_with('speech')
+
     async def run_timeout(self):
         await self.manager._EventManager__start_session(self.manager.session_id, Step.on_tts_end)
 

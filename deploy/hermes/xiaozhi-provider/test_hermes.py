@@ -1020,6 +1020,14 @@ class MusicShortcutTests(unittest.TestCase):
         provider._events = fake_events
         return provider
 
+    def test_missing_model_allows_music_but_does_not_retry_chat(self):
+        provider = self.provider(FakeBridge({'关机': {'handled': True, 'say': '已停止播放。'}}))
+        provider.model_missing = True
+        provider.search_failed_reply = '模型未配置。'
+        self.assertEqual(''.join(provider.response('s', [user('关机')])), '已停止播放。')
+        self.assertEqual(''.join(provider.response('s', [user('你好')])), '模型未配置。')
+        self.assertFalse(provider.requests)
+
     def test_the_bridge_plays_without_the_model(self):
         bridge = FakeBridge({"播放梁静茹的勇气。": {"handled": True, "say": "好的，梁静茹的勇气。", "end": True}})
         provider = self.provider(bridge)
@@ -1063,6 +1071,17 @@ class MusicShortcutTests(unittest.TestCase):
         spoken = "".join(provider.response("s", [user("我回来了，放首歌。")]))
         self.assertEqual(spoken, "好，客厅灯和餐厅灯开了。好的。")
         self.assertEqual(provider.requests, [])
+
+    def test_local_shutdown_and_one_clarification_only_for_original_session(self):
+        bridge = FakeBridge({'播放测试曲': {'handled': True, 'say': '请确认', 'followup': True},
+                             '确认': {'handled': True, 'say': '好的'}, '天猫精灵，关机': {'handled': True, 'say': '已停止'}})
+        shortcut = hermes.MusicShortcut('http://127.0.0.1:4400', bridge)
+        self.assertEqual(shortcut.handle('播放测试曲', 'one'), '请确认')
+        self.assertIsNone(shortcut.handle('确认', 'two'))
+        self.assertEqual(shortcut.handle('确认', 'one'), '好的')
+        self.assertIsNone(shortcut.handle('确认', 'one'))
+        self.assertEqual(shortcut.handle('天猫精灵，关机', 'one'), '已停止')
+        self.assertEqual(len(bridge.posts), 3)
 
     def test_wired_from_the_config(self):
         provider = hermes.LLMProvider({"api_key": "x", "music_url": "http://host.docker.internal:4400"})

@@ -16,6 +16,7 @@ import requests
 import manage as m
 import songloft_host as local
 import voice_route
+from music_options import DEFAULT_CORRECTIONS
 
 
 # Only expose these two lists from the same project defaults used by the bridge.
@@ -32,18 +33,40 @@ class Problem(Exception):
     """Only fixed, user-facing messages belong here."""
 
 
-class Options(BaseModel):
+class ModelSettings(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, allow_inf_nan=False)
+    model_provider: Literal['deepseek', 'openai_compatible']
+    model_base_url: str = Field(default='', max_length=512)
+    model: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$')
+
+    @model_validator(mode='after')
+    def provider(self):
+        if self.model_provider == 'deepseek':
+            if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}', self.model):
+                raise ValueError('invalid DeepSeek model')
+            self.model_base_url = ''
+        else:
+            self.model_base_url = m.model_endpoint(self.model_dump(include=set(ModelSettings.model_fields)))[0]
+        return self
+
+
+class ModelCheck(ModelSettings):
+    key: SecretStr = SecretStr('')
+
+
+class Options(ModelSettings):
+    model_provider: Literal['deepseek', 'openai_compatible'] = 'deepseek'
     voice_mode: Literal['local', 'official', 'custom'] = 'local'
     voice_ws: str = Field(default='', max_length=512)
     voice_ota: str = Field(default='', max_length=512)
     voice_device: str = Field(default='', pattern=r'^(?:([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})?$')
-    model_provider: Literal['deepseek', 'openai_compatible'] = 'deepseek'
-    model_base_url: str = Field(default='', max_length=512)
-    model: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$')
     songloft: bool
     netease_metadata: bool
     netease_live_search: bool
+    netease_speaker_cast: bool = False
+    title_corrections: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CORRECTIONS), max_length=40)
+    music_model_help: bool = False
+    music_attenuation: int = Field(default=10, ge=0, le=24)
     auto_recover: bool = False
     songloft_autostart: bool = False
     songloft_recover: bool = False
@@ -56,18 +79,26 @@ class Options(BaseModel):
     output: Literal['native_xiaomi', 'edge'] = 'native_xiaomi'
 
     @model_validator(mode='after')
-    def provider(self):
+    def voice(self):
         if self.voice_mode == 'custom' or self.voice_ws:
             voice_route.validate_url(self.voice_ws)
         if self.voice_ota:
             voice_route.validate_url(self.voice_ota, ota=True)
-        if self.model_provider == 'deepseek':
-            if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}', self.model):
-                raise ValueError('invalid DeepSeek model')
-            self.model_base_url = ''
-        else:
-            self.model_base_url = m.model_endpoint(self.model_dump())[0]
         return self
+
+    @field_validator('title_corrections')
+    @classmethod
+    def corrections(cls, pairs):
+        result = {}
+        for raw, target in pairs.items():
+            a, b = (re.sub(r' +', '', v.lower()) for v in (raw, target))
+            if any(not re.fullmatch(r'[一-鿿a-z0-9]{2,32}', v) or re.search(r'\d{5}|密码|验证码|密钥|令牌', v)
+                   for v in (a, b)) or a in result:
+                raise ValueError('invalid song correction')
+            result[a] = b
+        if result.keys() & set(result.values()):
+            raise ValueError('chained correction')
+        return result
 
     @field_validator('keywords', 'exit_words')
     @classmethod
@@ -135,6 +166,13 @@ def public():
                 speaker_lan=cfg['speaker_lan'], pending=(m.RUN / 'pending-restart').exists())
 
 
+def credential(secret):
+    value = secret.get_secret_value().strip()
+    if value and not re.fullmatch(r'[!-~]{1,4096}', value):
+        raise Problem('凭据不可包含空格、换行或非 ASCII 字符。')
+    return value
+
+
 def save(change):
     cfg = m.settings()
     old, _, _ = values(cfg)
@@ -142,11 +180,9 @@ def save(change):
         from .script_picker import selected
         cfg['songloft_script'] = selected(change.script_choice)
     url = root_url(change.url)
-    token = change.token.get_secret_value().strip()
-    key = change.key.get_secret_value().strip()
-    voice_token = change.voice_token.get_secret_value().strip()
-    if any(s and not re.fullmatch(r'[!-~]{1,4096}', s) for s in (token, key, voice_token)):
-        raise Problem('凭据不可包含空格、换行或非 ASCII 字符。')
+    token = credential(change.token)
+    key = credential(change.key)
+    voice_token = credential(change.voice_token)
     if url != old and not (url and token):
         raise Problem('更换 Songloft 地址必须同时填写新令牌。')
     if ((url != old and os.getenv('SONGLOFT_URL')) or (token and os.getenv('SONGLOFT_TOKEN'))
@@ -172,6 +208,10 @@ def save(change):
             raise Problem('首次使用或更换兼容服务地址时，请填写该服务的 API 密钥。')
     if update['netease_live_search']:
         update['netease_metadata'] = True
+    if not (update['songloft'] and update['netease_live_search'] and update['voice_mode'] == 'local'):
+        update['netease_speaker_cast'] = False
+    if url != old and update['netease_speaker_cast']:
+        raise Problem('更换曲库地址时请先关闭音箱投放，保存并检查新服务的音箱后再启用。')
     if not update['songloft']:
         update['songloft_autostart'] = False
     if update['songloft_autostart']:
@@ -235,7 +275,9 @@ def request(url, bearer='', timeout=4):
         headers = {'Authorization': 'Bearer ' + bearer} if bearer else {}
         with session.get(url, headers=headers, allow_redirects=False, timeout=(2, timeout)) as response:
             if response.status_code in (401, 403):
-                raise Problem('认证失败，请核对已保存的凭据。')
+                raise Problem(f'认证失败（HTTP {response.status_code}），请核对凭据和访问权限。')
+            if response.status_code in (404, 405) and url.endswith('/models'):
+                raise Problem(f'模型列表接口不可用（HTTP {response.status_code}），请核对基础地址和 /models 支持。')
             if response.status_code != 200:
                 raise Problem(f'服务返回 HTTP {response.status_code}。')
             return response.json()
@@ -275,20 +317,50 @@ def check_voice():
 def check(kind):
     if kind == 'voice':
         return check_voice()
-    cfg = m.settings()
-    url, token, key = values(cfg)
-    if kind == 'songloft':
+    if kind in ('songloft', 'speaker'):
+        url, token, _ = values()
         if not url or not token:
             raise Problem('请先保存 Songloft 地址与令牌。')
+        if kind == 'speaker':
+            data = request(url + '/api/v1/media-players', token)
+            rows = data.get('devices') if isinstance(data, dict) else None
+            if not isinstance(rows, list) or not all(isinstance(d, dict) for d in rows):
+                raise Problem('无法确认设备列表，请检查 Songloft 版本。')
+            speakers = [d for d in rows if d.get('type') in ('speaker', 'group')]
+            if not speakers:
+                raise Problem('未找到受管音箱。请在 Songloft 启用智能音箱插件，接入并勾选目标音箱。')
+            if len(speakers) != 1 or speakers[0]['type'] != 'speaker':
+                raise Problem('请在 Songloft 中只保留一台受管音箱，不使用投放分组。')
+            if speakers[0].get('available') is not True:
+                raise Problem('受管音箱离线，请检查 Songloft 智能音箱插件。')
+            return '检测到一台在线受管音箱。未发送播放指令，歌曲权限由网易云插件判断。'
         data = request(url + '/api/v1/songs?type=local&limit=1&after=', token)
         if not isinstance(data, dict) or 'songs' not in data:
             raise Problem('未收到有效的曲库响应。')
         return '曲库认证成功'
+    return check_model()
+
+
+def check_model(form: ModelCheck | None = None):
+    saved = m.settings()
+    cfg = saved if form is None else form.model_dump(exclude={'key'})
     base, loopback = m.model_endpoint(cfg)
+    same = (cfg.get('model_provider', 'deepseek') == saved.get('model_provider', 'deepseek')
+            and base == m.model_endpoint(saved)[0])
+    key = credential(form.key) if form is not None else ''
+    changed = bool(key) or not same or cfg['model'] != saved['model']
+    if not key and same:
+        key = m.model_key(saved)
     if not key and not loopback:
-        raise Problem('尚未配置当前模型服务的密钥。')
-    data = request(base + '/models', key, timeout=8)
+        raise Problem('请填写当前模型服务的 API 密钥。更换服务或地址后不能沿用原密钥。')
+    try:
+        data = request(base + '/models', key, timeout=8)
+    except requests.exceptions.JSONDecodeError:
+        data = None
+    except requests.RequestException:
+        raise Problem('无法连接模型服务，请检查基础地址、网络和证书。') from None
     if not isinstance(data, dict) or not isinstance(data.get('data'), list):
         raise Problem('未收到兼容的模型列表，请检查基础地址及 /models 支持。')
     found = any(isinstance(x, dict) and x.get('id') == cfg['model'] for x in data['data'])
-    return '连接成功，列表中包含所选模型。' if found else '连接成功，但列表中未找到所选模型。'
+    result = '连接成功，列表中包含所选模型。' if found else '连接成功，但列表中未找到所选模型。'
+    return result + ('当前填写的配置尚未保存。' if changed else '本次使用已保存的配置。')

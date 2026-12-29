@@ -133,6 +133,7 @@ def command(name, cfg, key):
                 'API_SERVER_KEY', 'XIAOQI_HERMES_API_KEY', 'HERMES_HOME', 'OPENAI_API_KEY',
                 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL',
                 'XIAOAI_OPENAI_API_KEY', 'XIAOAI_OPENAI_BASE_URL', 'DEEPSEEK_BASE_URL',
+                'XIAOAI_SPELL_BASE', 'XIAOAI_SPELL_KEY',
                 'XIAOAI_VOICE_WS', 'XIAOAI_VOICE_TOKEN'):
         env.pop(var, None)
     env.update(PYTHONUTF8='1', PYTHONUNBUFFERED='1', NO_PROXY='127.0.0.1,localhost')
@@ -156,7 +157,15 @@ def command(name, cfg, key):
                XIAOZHI_TTS_OUTPUT_MODE='sherpa' if server_audio else 'native_xiaomi')
     if name == 'gateway':
         env['XIAOQI_HERMES_API_KEY'] = key
+        # The local Hermes listener can be healthy even without a usable upstream model.
+        _, loopback = model_endpoint(cfg)
+        env['XIAOAI_MODEL_MISSING'] = '1' if not loopback and not model_key(cfg) else '0'
     else:
+        if cfg['songloft'] and cfg.get('music_model_help') is True and 'gateway' in services(cfg):
+            base, loopback = model_endpoint(cfg)
+            credential = model_key(cfg)
+            if credential or loopback:
+                env.update(XIAOAI_SPELL_BASE=base, XIAOAI_SPELL_KEY=credential)
         for var in ('SONGLOFT_TOKEN', 'SONGLOFT_URL'):
             if var in os.environ:
                 env[var] = os.environ[var]

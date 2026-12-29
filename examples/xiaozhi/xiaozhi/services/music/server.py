@@ -101,7 +101,11 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
             return self._json({"error": "bad json"}, 400)
         try:
             if path == "/music/command":
-                result = self.service.command(str(body.get("text") or ""))
+                # Only the local voice gateway may use contextual, model-assisted requests.
+                session = body.get('voice_session') if self.client_address[0] == '127.0.0.1' else None
+                if not isinstance(session, str) or len(session) > 80:
+                    session = ''
+                result = self.service.command(str(body.get('text') or ''), session)
             elif path == "/music/play":
                 result = self.service.play_query(str(body.get("query") or ""))
             elif path == "/music/control":

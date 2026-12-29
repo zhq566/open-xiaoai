@@ -29,6 +29,13 @@ def get_barge_in_setting(key, default):
     return APP_CONFIG.get("barge_in", {}).get(key, default)
 
 
+def guarded_player():
+    player = getattr(get_music(), 'player', None)
+    if player and getattr(player.settings, 'voice_recovery', False):
+        return player
+    return None
+
+
 DEFAULT_EXIT_WORDS = ("拜拜", "再见", "退出", "退下", "没事了", "不用了", "结束对话", "bye", "goodbye")
 # Exit words that mean nothing but goodbye: opening an utterance they end the
 # conversation even when more follows.
@@ -153,6 +160,7 @@ def exit_intent(text):
 class Step:
     idle = "idle"
     on_interrupt = "on_interrupt"
+    on_music_wake = "on_music_wake"
     on_wakeup = "on_wakeup"
     on_barge_in = "on_barge_in"
     on_exit_words = "on_exit_words"
@@ -387,6 +395,13 @@ class __EventManager:
             end_after_reply, self.end_after_reply = self.end_after_reply, False
         exit_after_answer = exit_after_answer or (end_after_reply and trigger_step == Step.on_tts_end)
 
+        local = APP_CONFIG['wakeup'].get('local_gateway') is True
+        player = guarded_player()
+        followup = bool(player and player.awaiting() and trigger_step == Step.on_tts_end)
+        guarded = bool(player and (player.playing or followup))
+        if guarded and trigger_step == Step.on_tts_end and not followup:
+            exit_after_answer = True
+            HEALTH.emit('music_listen_end')
         vad = get_vad()
         codec = get_audio_codec()
         speaker = get_speaker()
@@ -395,7 +410,7 @@ class __EventManager:
         # 先取消之前的 VAD 检测和音频输入输出流
         xiaozhi.set_device_state(DeviceState.IDLE)
         listen_from = keyword_at = None
-        if trigger_step == Step.on_barge_in:
+        if trigger_step in (Step.on_barge_in, Step.on_music_wake):
             listen_from, self.listen_from = self.listen_from, None
             keyword_at, self.keyword_at = self.keyword_at, None
             # Whatever the server still sends for the interrupted reply is dropped.
@@ -446,12 +461,12 @@ class __EventManager:
             vad.resume("speech")
         else:
             vad.resume("speech", since=listen_from)
+        timeout = APP_CONFIG['wakeup']['timeout']
         step, speech_buffer = await self.wait_next_step(
-            session_id,
-            timeout=APP_CONFIG["wakeup"]["timeout"],
+            session_id, timeout=min(timeout, 6) if guarded else timeout,
         )
         if step == "timeout":
-            await self._end_session(session_id, xiaozhi, speaker)
+            await self._end_session(session_id, xiaozhi, speaker, goodbye=not (guarded or local))
             return
         if step != Step.on_speech:
             return
@@ -473,7 +488,18 @@ class __EventManager:
 
         # 等待说话结束
         vad.resume("silence")
-        step, _ = await self.wait_next_step(session_id)
+        limit = 10 if guarded else (30 if local else None)
+        step, _ = await self.wait_next_step(session_id, timeout=limit)
+        if step == 'timeout' and limit is not None:
+            # Continuous background playback is not a command. Discard, don't transcribe.
+            xiaozhi.set_device_state(DeviceState.IDLE)
+            HEALTH.emit('music_listen_timeout' if guarded else 'voice_noise_timeout')
+            try:
+                await xiaozhi.protocol.send_abort_speaking(AbortReason.ABORT)
+            finally:
+                await self._end_session(session_id, xiaozhi, speaker,
+                                        reason='music_noise' if guarded else 'voice_noise', goodbye=False)
+            return
         if step != Step.on_silence:
             return
 
@@ -482,11 +508,16 @@ class __EventManager:
         xiaozhi.set_device_state(DeviceState.IDLE)
 
         # 服务端没识别出内容时不会回复，也就不会再触发 TTS 结束。
-        # 不要一直干等：提示用户重说，然后重新开始听。
+        # 本地网关没有识别结果时直接结束，避免重说提示被麦克风再录进去。
         step, _ = await self.wait_next_step(
             session_id, timeout=get_vad_setting("no_reply_timeout", 5)
         )
         if step != "timeout":
+            return
+        if guarded or local:
+            HEALTH.emit('music_listen_timeout' if guarded else 'voice_empty')
+            await self._end_session(session_id, xiaozhi, speaker,
+                                    reason='music_empty' if guarded else 'voice_empty', goodbye=False)
             return
         print("🤷 没有识别到用户说的内容，提示重说")
         prompt = get_vad_setting("no_reply_prompt", "我没听清，再说一遍？")
@@ -572,7 +603,7 @@ class __EventManager:
         except Exception as error:
             print(f"⚠️ 调整音乐音量失败: {error}")
 
-    async def wakeup(self, text, source):
+    async def wakeup(self, text, source, position=None):
         if source == "kws":
             # Music down before the wake prompt; it comes back when the
             # conversation ends. Never hold up the wake for it.
@@ -580,6 +611,14 @@ class __EventManager:
                 await asyncio.wait_for(asyncio.shield(self._music("on_wake")), 1.5)
             except asyncio.TimeoutError:
                 pass
+            player = guarded_player()
+            if player and player.playing:
+                # No long greeting over a one-breath command. Replay from the KWS hit.
+                self.keyword_at = position
+                self.listen_from = max(0, position - 1600) if position is not None else None
+                HEALTH.emit('music_wake')
+                self._begin_session(Step.on_music_wake)
+                return
         before_wakeup = APP_CONFIG["wakeup"]["before_wakeup"]
         get_kws().pause()  # 暂停 KWS 检测
         try:

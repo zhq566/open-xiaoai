@@ -111,6 +111,34 @@ def clean(text, names=()):
     return t
 
 
+_PLATFORM = r'网易云(?:音乐)?'
+_PLATFORM_BEFORE = re.compile(rf'^(?:在|用|从)?{_PLATFORM}(?:里|上)?(?=播放|播一下|放一首|放首|听一下)')
+_PLATFORM_AFTER = re.compile(rf'^{_PLATFORM}(?:里|上)?(?:的)?(?=.+)')
+_FRAGMENT = re.compile(rf'(?:{_PLATFORM}|音乐)的([一-鿿]{{2,18}})')
+
+
+def voice_song(text, names=()):
+    """Local voice only: explicit platform command, or a clipped title needing consent."""
+    original = clean(text, names)
+    t = original
+    fragment = _FRAGMENT.fullmatch(t)
+    if fragment:
+        title = fragment[1]
+        if (_NOT_MUSIC.search(title) or title in _GENERIC or
+                re.search('密码|验证码|令牌|密钥|手机|地址|账号|关机|停止|暂停|关闭|搜索|歌词|推荐|谁|吗|怎么', title)):
+            return None
+        return Intent('confirm_title', query=title, music=True)
+    t = _PLATFORM_BEFORE.sub('', t)
+    match = _PLAY.fullmatch(t)
+    if not match:
+        return None
+    rest = match['rest']
+    title = _PLATFORM_AFTER.sub('', rest)
+    if title != rest:
+        t = t[:match.start('rest')] + title
+    return parse(t) if t != original else None
+
+
 def _query(rest):
     """(what to look for, whether a singer was named) from what follows the verb."""
     rest = _LISTEN_TAIL.sub("", rest) if len(rest) > 1 else rest

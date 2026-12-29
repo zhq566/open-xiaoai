@@ -360,7 +360,13 @@ class DeviceSession:
         finally:
             if turn_state["tts_started"] and not self._closed:
                 try:
-                    await self.send_json({"type": "tts", "state": "stop"})
+                    stop = {"type": "tts", "state": "stop"}
+                    # A failed model lookup isn't a request to keep opening the microphone.
+                    provider = getattr(self.llm, 'provider', None)
+                    failed = getattr(provider, 'search_failed_reply', None)
+                    if failed and ''.join(reply_parts).strip() == failed:
+                        stop['end_turn'] = True
+                    await self.send_json(stop)
                 except Exception:
                     pass
 

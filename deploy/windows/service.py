@@ -3,6 +3,28 @@ import os
 from pathlib import Path
 import runpy
 import sys
+import threading
+import time
+
+
+class TimedOutput:
+    """Stamp Python output at emission, including when print writes a line in chunks."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.start = True
+        self.lock = threading.RLock()
+
+    def write(self, text):
+        with self.lock:
+            for part in text.splitlines(keepends=True):
+                if self.start and part.strip():
+                    self.stream.write(time.strftime('%H:%M:%S  '))
+                self.stream.write(part)
+                self.start = part.endswith(('\n', '\r'))
+        return len(text)
+
+    def __getattr__(self, key):
+        return getattr(self.stream, key)
 
 HERE = Path(__file__).resolve().parent
 DEPLOY = HERE.parent
@@ -23,6 +45,8 @@ def apply_voice_settings(config, settings):
 
 
 def bridge():
+    sys.stdout = TimedOutput(sys.stdout)
+    sys.stderr = TimedOutput(sys.stderr)
     import json
     import voice_route
     from dotenv import dotenv_values
@@ -39,6 +63,7 @@ def bridge():
                       OPEN_XIAOAI_HEALTH_LOG=str(RUN / 'bridge-health.jsonl'))
     APP_CONFIG['xiaozhi'].update(voice_route.network(settings, HERE, RUN))
     mode = settings.get('voice_mode', 'local')
+    APP_CONFIG['wakeup']['local_gateway'] = mode == 'local'
 
     def report(connected):
         path = RUN / 'voice-link.json'
@@ -60,10 +85,17 @@ def bridge():
             return (os.getenv(name) or env.get(name) or '').strip()
 
         os.environ['SONGLOFT_TOKEN'] = value('SONGLOFT_TOKEN')
+        from title_spelling import from_environment
+        from music_options import DEFAULT_CORRECTIONS
+        music.update(voice_recovery=mode == 'local',
+                     music_db=settings.get('music_attenuation', 10), duck_db=45,
+                     title_corrections=settings.get('title_corrections', DEFAULT_CORRECTIONS),
+                     suggest_title=from_environment(settings))
         music.update(backend='songloft', http_port=4400, base_url=settings['speaker_base_url'],
                      songloft_url=value('SONGLOFT_URL'), songloft_dav_plugin=value('SONGLOFT_DAV_PLUGIN'),
                      songloft_netease_metadata=settings['netease_metadata'] is True,
-                     songloft_netease_live_search=settings['netease_live_search'] is True)
+                     songloft_netease_live_search=settings['netease_live_search'] is True,
+                     songloft_netease_cast=settings.get('netease_speaker_cast') is True)
     runpy.run_path(str(root / 'xiaozhi/services/audio/kws/keywords.py'), run_name='__main__')
     runpy.run_path(str(root / 'main.py'), run_name='__main__')
 

@@ -117,6 +117,12 @@ class Found:
     # A provider may report an ambiguity or metadata-only match, never a queue.
     notice: str = ""
     source: str = ""
+    method: str = ""
+    candidates: int = 0
+    stages: list = field(default_factory=list)
+    reason: str = ""
+    correction: str = ""
+    corrected_query: str = ""
 
 
 class MusicLibrary:

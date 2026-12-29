@@ -729,7 +729,7 @@ def _could_become_filler(text):
 
 # Words a music request has; only those texts are shown to the bridge.
 MUSIC_HINT = re.compile(
-    r"播|放|听|唱|歌|曲|音乐|暂停|停|下一首|上一首|换|切歌|继续|接着|循环|随机|关掉|关了|关闭"
+    r"播|放|听|唱|歌|曲|音乐|暂停|停|下一首|上一首|换|切歌|继续|接着|循环|随机|关掉|关了|关闭|关机"
     r"|专辑|有没有|几首|多少首|有.{1,16}吗"
 )
 
@@ -744,12 +744,19 @@ class MusicShortcut:
         # Starting a song asks the speaker a couple of things over WiFi.
         self.timeout = timeout
 
-    def handle(self, request):
-        """What to say when the bridge took the request ("" for nothing), else None."""
-        if not MUSIC_HINT.search(request):
+        self.followups = {}
+
+    def handle(self, request, session_id=''):
+        """Route one short clarification to the same local voice session only."""
+        now = time.monotonic()
+        followup = self.followups.pop(session_id, 0) > now
+        if not MUSIC_HINT.search(request) and not (followup and len(request) <= 48):
             return None
+        body = {'text': request}
+        if self.url == 'http://127.0.0.1:4400' and session_id:
+            body['voice_session'] = session_id
         try:
-            resp = self.client.post(f"{self.url}/music/command", json={"text": request}, timeout=self.timeout)
+            resp = self.client.post(f"{self.url}/music/command", json=body, timeout=self.timeout)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
@@ -757,6 +764,10 @@ class MusicShortcut:
             return None
         if not data.get("handled"):
             return None
+        if data.get('followup') and 'voice_session' in body:
+            if len(self.followups) >= 32:
+                self.followups.clear()
+            self.followups[session_id] = time.monotonic() + 20
         return str(data.get("say") or "")
 
 
@@ -806,6 +817,9 @@ class LLMProvider(LLMProviderBase):
         self.slim_system_prompt = str(config.get("slim_system_prompt", True)).lower() not in ("false", "0", "no")
         self.search_filler = config.get("search_filler", "我查一下。")
         self.search_failed_reply = config.get("search_failed_reply", "这次没查到，你再问我一次吧。")
+        self.model_missing = os.getenv('XIAOAI_MODEL_MISSING') == '1'
+        if self.model_missing:
+            self.search_failed_reply = '对话模型尚未配置，请在管理中心设置。'
         # Spoken when even the retry claims a switch (or a state) that no tool backs up.
         self.claim_failed_reply = config.get("claim_failed_reply", "这次没有真正执行成功，你再说一遍吧。")
         self.state_failed_reply = config.get("state_failed_reply", "这次没查到设备现在的状态，你再问我一次吧。")
@@ -976,13 +990,16 @@ class LLMProvider(LLMProviderBase):
             dialogue = self._with_note(dialogue, rest, scene_note)
             request, sent = rest, f"{rest}\n{scene_note}"
 
-        said = self.music.handle(request) if self.music and users else None
+        said = self.music.handle(request, session_id) if self.music and users else None
         if said is not None:
             logger.bind(tag=TAG).info(f"音乐请求已由桥接处理: {request} -> {said!r}")
             if said:
                 yield said
             return
 
+        if self.model_missing:
+            yield self.search_failed_reply
+            return
         if self.tool_guard and is_unclear_after_schedule(dialogue, request):
             logger.bind(tag=TAG).warning(f"刚定好定时任务，这句没说设备和时间，只回答或反问: {request}")
             dialogue = self._with_note(dialogue, sent, UNCLEAR_NOTE)

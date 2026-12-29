@@ -39,6 +39,12 @@ class FakeSongloft(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.calls.append((self.command, self.path))
+        if self.path == '/sub/api/v1/jsplugin/daily-recommendation/netease/play':
+            if self.headers.get('Authorization') != 'Bearer test-only':
+                return self.reply(401, b'{}')
+            self.server.casts.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            return self.reply(self.server.cast_status, json.dumps(self.server.cast_result).encode(),
+                              Location='/must-not-follow')
         if self.path != "/sub/api/v1/jsplugin/daily-recommendation/netease/search":
             return self.reply(404, b"")
         if self.headers.get("Authorization") != "Bearer test-only":
@@ -57,6 +63,8 @@ class FakeSongloft(BaseHTTPRequestHandler):
             return self.reply(200, b'{"version":"2.13.17"}')
         if self.headers.get("Authorization") != "Bearer test-only":
             return self.reply(401, b"denied")
+        if url.path == '/sub/api/v1/media-players':
+            return self.reply(200, json.dumps({'devices': self.server.devices}).encode())
         if url.path == "/sub/api/v1/playlists":
             return self.reply(200, b'{"total":1,"playlists":[{"name":"private-list"}]}')
         if url.path == "/sub/api/v1/songs":
@@ -97,6 +105,10 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.host.fail_page = self.host.redirect = False
         self.host.queries = []
         self.host.search_status = 200
+        self.host.casts = []
+        self.host.cast_status = 200
+        self.host.cast_result = {'accepted': True, 'speaker': 'private-device'}
+        self.host.devices = [{'type': 'speaker', 'available': True}]
         self.host.results = {"songs": [
             {"title": "女孩", "artist": "另一个人"},
             {"title": "帕莎女孩", "artist": "好烦", "album": "多云", "url": "private-url", "sourceId": 1},
@@ -235,6 +247,118 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.scripts)
         self.assertFalse(any(path.endswith("/play") for _, path in self.host.calls))
 
+    def enable_cast(self):
+        self.settings.voice_recovery = True
+        self.settings.songloft_netease_cast = True
+        self.settings.title_corrections = {'怕伤女孩': '帕莎女孩'}
+        self.host.results['songs'][1].update(id=701, artists=[dict(id=8, name='好烦', url='private')],
+                                            albumId=33, vip=True, duration=90.5, cover='private-cover')
+        self.enable_live()
+        return self.service.player
+
+    async def test_cast_only_explicit_local_voice_and_no_media(self):
+        p = self.enable_cast()
+        self.assertTrue(self.service.status()['netease_speaker_cast'])
+        self.assertNotIn('701', str(self.service.search('帕莎女孩')))
+        await asyncio.to_thread(self.service.play_query, '帕莎女孩')
+        await p.command('播放帕莎女孩')
+        await p.command('播放林雪的远方', session='local')
+        await p.command('有没有帕莎女孩这首歌', session='local')
+        self.assertFalse(self.host.casts)
+        reply = await p.command('播放怕伤女孩', session='local')
+        self.assertEqual(reply['kind'], 'cast')
+        self.assertTrue(reply['accepted'] and reply['end'])
+        self.assertNotIn('private', str(reply))
+        self.assertEqual(self.host.casts, [dict(target='speaker', id=701, track=dict(
+            id=701, title='帕莎女孩', artist='好烦', artists=[dict(id=8, name='好烦')],
+            album='多云', albumId=33, vip=True, duration=90.5))])
+        self.assertFalse(p.queue or p.playing or self.scripts)
+        self.assertFalse(any(path.startswith('/sub/api/v1/songs/') for _, path in self.host.calls))
+        with self.assertRaises(ValueError):
+            self.lib.open_media(self.lib.resolve('帕莎女孩').tracks[0], False, None)
+
+    async def test_platform_phrasing_cast_through_local_voice_http(self):
+        self.enable_cast()
+
+        async def speak(text, session='one'):
+            response = await asyncio.to_thread(requests.post, self.settings.base_url + '/music/command',
+                                               json={'text': text, 'voice_session': session}, timeout=5)
+            return response.json()
+
+        self.assertFalse((await speak('音乐的帕莎女孩', ''))['handled'])
+        self.assertFalse((await speak('音乐的密码是什么'))['handled'])
+        ask = await speak('音乐的帕莎女孩。')
+        self.assertTrue(ask['followup'])
+        self.assertFalse(ask['end'])
+        self.assertFalse((await speak('确认播放', 'other'))['handled'])
+        await speak('网易云音乐的帕莎女孩')
+        self.assertTrue((await speak('取消'))['end'])
+        self.assertFalse(self.host.casts or self.host.queries)
+        await speak('音乐的帕莎女孩')
+        reply = await speak('确认播放')
+        self.assertTrue(reply['end'] and reply['accepted'])
+        for text in ('播放网易云音乐的帕莎女孩', '用网易云播放帕莎女孩', '播放帕莎女孩'):
+            self.assertTrue((await speak(text))['accepted'], text)
+        self.assertEqual([c['id'] for c in self.host.casts], [701] * 4)
+        self.assertEqual([q['keyword'] for q in self.host.queries], ['帕莎女孩'] * 4)
+        preview = self.service.search('帕莎女孩')
+        self.assertNotIn('授权播放器', preview['notice'])
+        self.assertEqual(len(self.host.casts), 4)
+
+    async def test_cast_rejects_missing_offline_group_or_multiple_devices(self):
+        p = self.enable_cast()
+        device = self.host.devices[0]
+        for devices in ([], [{'type': 'client', 'available': True}], [device, device],
+                        [dict(device, available=False)], [dict(device, type='group')], [device, None]):
+            self.host.devices = devices
+            result = await p.command('播放帕莎女孩', session='one')
+            self.assertFalse(result['accepted'])
+        self.assertFalse(self.host.casts)
+
+    async def test_cast_does_not_guess_missing_id_or_interrupt_home_queue(self):
+        p = self.enable_cast()
+        row = self.host.results['songs'][1]
+        for bad in (None, 0, True, 'live:1', 'https://invalid', -2):
+            row['id'] = bad
+            self.assertFalse((await p.command('播放帕莎女孩', session='one'))['accepted'])
+        row['id'] = 700
+        self.host.results['songs'].append(dict(row, id=701))
+        self.assertTrue((await p.command('播放帕莎女孩', session='one'))['followup'])
+        self.host.results['songs'].pop()
+        p.reset_turn()
+        await p.command('播放晴空', session='one')
+        self.assertTrue(p.playing)
+        self.assertFalse((await p.command('播放帕莎女孩', session='one'))['accepted'])
+        self.assertTrue(p.playing)
+        self.assertFalse(self.host.casts)
+
+    async def test_cast_confirmation_rechecks_id_and_session(self):
+        p = self.enable_cast()
+        self.assertTrue((await p.command('播放帕沙女孩', session='one'))['followup'])
+        await p.command('确认播放', session='two')
+        await p.command('播放帕沙女孩', session='one')
+        self.host.results['songs'][1]['id'] = 702
+        self.assertIn('变化', (await p.command('确认播放', session='one'))['say'])
+        self.assertFalse(self.host.casts)
+        await p.command('播放帕沙女孩', session='one')
+        self.assertTrue((await p.command('确认播放', session='one'))['accepted'])
+        self.assertEqual(self.host.casts[0]['id'], 702)
+
+    async def test_cast_failure_no_redirect_retry_or_private_details(self):
+        p = self.enable_cast()
+        for code, accepted in ((401, False), (403, False), (302, True), (500, True), (200, 'false'), (200, False)):
+            self.host.cast_status = code
+            self.host.cast_result = {'accepted': accepted, 'error': 'private'}
+            reply = await p.command('播放帕莎女孩', session='one')
+            self.assertNotIn('private', str(reply))
+            self.assertFalse(reply['accepted'])
+        self.assertEqual(len(self.host.casts), 6)
+        self.assertFalse(any('must-not-follow' in path for _, path in self.host.calls))
+        with patch.object(self.lib.client, 'send_to_speaker', side_effect=requests.Timeout('private')) as send:
+            reply = await p.command('播放帕莎女孩', session='one')
+            self.assertNotIn('private', str(reply))
+            send.assert_called_once()
+
     async def test_live_search_requires_confirmed_miss_and_music_intent(self):
         self.host.songs.extend([song(8, "远方", "另一位", NETEASE), dict(song(9, "不支持"), format="ogg")])
         self.enable_live(synced=3)
@@ -350,6 +474,152 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.service.player.clock = lambda: 10**15
         self.assertEqual((await self.fetch(url)).status_code, 404)
         self.assertEqual(len(self.host.calls), 2)
+
+    async def test_unique_live_tag_is_a_home_hit_without_network(self):
+        self.host.songs += [song(8, '改变自己 (Live)', '王力宏'), song(9, '改变自己', '王力宏', NETEASE)]
+        self.enable_live(synced=3)
+        with patch('xiaozhi.services.audio.health.HEALTH.emit') as emit:
+            result = self.service.search('王力宏的改变自己')
+            self.assertEqual((result['kind'], result['source'], result['method']), ('track', 'local', 'version'))
+            self.assertEqual((result['base_title'], result['version']), ('改变自己', 'live'))
+            self.assertEqual(result['title'], '改变自己 (Live)')
+            self.assertEqual([step['stage'] for step in result['stages']], ['home'])
+            emit.assert_called_once_with('music_lookup', stages=result['stages'])
+            self.assertNotIn('改变自己', str(emit.call_args))
+            with patch.object(self.service.player, 'play_found', return_value={'handled': True}) as play:
+                await self.service.player.command('请播放王力宏的改变自己')
+                self.assertEqual(play.await_args.args[0].tracks[0].id, '8')
+        self.assertEqual(self.lib.find('王力宏的改变自己现场版').method, 'exact')
+        self.assertEqual(self.lib.find('王力红的改变自己').method, 'phonetic_version')
+        self.assertFalse(self.host.queries)
+        self.assertFalse(self.scripts)
+
+    def test_prefer_plain_then_studio_and_honor_explicit_versions(self):
+        self.host.songs.extend([song(8, '山海 (Live)'), song(9, '山海（录音室版）')])
+        self.lib.scan()
+        self.assertEqual(self.lib.find('林雪的山海').tracks[0].id, '9')
+        self.host.songs.append(song(10, '山海'))
+        self.lib.scan()
+        self.assertEqual(self.lib.find('林雪的山海').tracks[0].id, '10')
+        self.assertEqual(self.lib.find('林雪的山海演唱会版').tracks[0].id, '8')
+        self.assertEqual(self.lib.find('林雪的星河现场版').kind, 'none')
+        self.assertEqual(self.lib.find('林雪的星河现场版').stages[0]['reason'], 'version')
+
+    def test_distinct_albums_and_special_versions_do_not_auto_play(self):
+        self.host.songs.extend([dict(song(8, '山海 (Live)'), album='甲'), dict(song(9, '山海 (Live)'), album='乙')])
+        for n, tag in enumerate(['伴奏', '翻唱', 'DJ', '串烧', '纯音乐', 'Remix', 'Cover', '翻唱 Live'], 10):
+            self.host.songs.append(dict(song(n, f'特别曲目{n} ({tag})'), file_path=f'林雪 - 特别曲目{n}.mp3'))
+        self.lib.scan()
+        self.assertEqual(self.lib.find('林雪的山海').kind, 'ambiguous')
+        for n in range(10, 18):
+            self.assertEqual(self.lib.find(f'林雪的特别曲目{n}').kind, 'none')
+        self.assertEqual(self.lib.find('另一位的山海').stages[0]['reason'], 'artist')
+
+    def test_file_alias_requires_artist_and_never_changes_media_identity(self):
+        self.host.songs[0].update(file_path=r'D:\private\01. 林雪 - 云端.flac', format='flac')
+        self.host.songs.append(dict(song(8, '别名'), file_path=r'D:\private\其他人 - 错歌.mp3'))
+        self.lib.scan()
+        found = self.lib.find('林雪的云端')
+        self.assertEqual((found.method, found.tracks[0].id), ('filename', '1'))
+        self.assertEqual(found.tracks[0].title, '晴空')
+        self.assertEqual(self.lib.find('云端').kind, 'none')
+        self.assertEqual(self.lib.find('林雪的错歌').kind, 'none')
+        self.assertNotIn('private', str(self.service.search('林雪的云端')))
+        self.assertNotIn('private', str(found.tracks))
+        self.assertEqual(self.lib._track_from_row(self.host.songs[0]), found.tracks[0])
+
+    async def test_layer_trace_and_online_fallback_only_return_metadata(self):
+        self.enable_live()
+        self.host.results = {'songs': [{'title': '山海 (Live)', 'artist': '林雪'}, {'title': '山海', 'artist': '其他'}]}
+        result = self.service.search('林雪的山海')
+        self.assertEqual([step['stage'] for step in result['stages']], ['home', 'netease', 'netease_live'])
+        self.assertEqual(result['stages'][-1]['returned'], 2)
+        self.assertEqual((result['kind'], result['method'], result['playable']), ('metadata', 'version', False))
+        self.assertFalse(self.service.player.queue)
+        self.assertNotIn('live:0', self.lib.by_id)
+        self.host.results = {'songs': []}
+        self.assertEqual(self.service.search('另一首')['stages'][-1]['reason'], 'empty')
+        self.host.search_status = 401
+        self.assertEqual(self.service.search('失败测试')['stages'][-1]['outcome'], 'denied')
+        self.assertEqual(len(self.service.search('林雪的远方')['stages']), 2)
+
+    async def test_dictionary_local_first_and_online_metadata_only(self):
+        self.settings.voice_recovery = True
+        self.settings.title_corrections = {'怕伤女孩': '帕莎女孩', '派摄女孩': '帕莎女孩', '晴空': '星河'}
+        self.enable_live()
+        p = self.service.player
+        self.assertEqual(self.service.search('晴空')['source'], 'local')
+        for text in ('播放怕伤女孩', '播放派摄女孩'):
+            reply = await p.command(text, session='A')
+            self.assertEqual(reply['kind'], 'metadata')
+            self.assertTrue(reply['end'])
+            self.assertFalse(reply['playable'])
+        self.assertEqual([item['keyword'] for item in self.host.queries], ['帕莎女孩'] * 2)
+        self.assertFalse(self.scripts)
+        self.assertFalse(p.queue)
+
+    async def test_near_suggestion_requires_confirmation_and_recheck(self):
+        self.settings.voice_recovery = True
+        self.host.songs.append(song(10, '帕莎女孩'))
+        self.lib.scan()
+        p = self.service.player
+        for request in ('播放怕伤女孩', '播放派摄女孩', '播放林雪的帕沙女海'):
+            result = await p.command(request, session='one')
+            self.assertTrue(result.get('followup'), request)
+            self.assertFalse(p.playing)
+        self.assertFalse((await p.command('确认播放', session='two'))['handled'])
+        await p.command('播放怕伤女孩', session='one')
+        self.lib.stale = True
+        self.assertIn('变化', (await p.command('确认播放', session='one'))['say'])
+        self.lib.stale = False
+        self.assertFalse(self.scripts)
+        await p.command('播放怕伤女孩', session='one')
+        await p.command('确认播放', session='one')
+        self.assertTrue(p.playing)
+        self.assertEqual(p.current.id, '10')
+        await p.command('天猫精灵，关机。', ('天猫精灵',), session='one')
+        self.assertFalse(p.playing)
+        self.assertIn('killall xqmusic', self.scripts[-1])
+        self.assertFalse((await p.command('电脑关机'))['handled'])
+
+    async def test_followup_expires_and_ignores_unrelated_text(self):
+        self.settings.voice_recovery = True
+        self.enable_live()
+        p = self.service.player
+        p.clock = lambda: 1
+        r = await p.command('播放不存在的歌名', session='A')
+        self.assertTrue(r['followup'])
+        p.clock = lambda: 22
+        self.assertFalse((await p.command('晴空', session='A'))['handled'])
+        await p.command('播放不存在的歌名', session='A')
+        self.assertFalse((await p.command('今天天气怎么样', session='A'))['handled'])
+        self.assertEqual(len(self.host.queries), 2)
+        await p.command('播放星河', session='A')
+        result = await p.command('歌手是林雪', session='A')
+        self.assertTrue(result['followup'])
+        self.assertIn('林雪的星河', result['say'])
+        await p.command('取消', session='A')
+        self.assertFalse(p.awaiting())
+        self.assertFalse(self.scripts)
+
+    async def test_model_guesses_must_be_near_and_rechecked(self):
+        self.settings.voice_recovery = True
+        self.enable_live()
+        p = self.service.player
+        with patch.object(self.lib, 'suggest_title', return_value='帕莎女孩') as spell:
+            result = await p.command('播放怕伤女孩', session='A')
+            self.assertEqual(result['kind'], 'metadata')
+            spell.assert_called_once_with('怕伤女孩')
+            self.assertEqual([item['keyword'] for item in self.host.queries], ['怕伤女孩', '帕莎女孩'])
+            spell.return_value = '晴空'
+            self.assertTrue((await p.command('播放深夜火车', session='A'))['followup'])
+            self.assertNotIn('晴空', str(self.host.queries))
+            self.assertFalse(self.scripts)
+            spell.reset_mock()
+            await p.command('播放钢琴伴奏', session='A')
+            await p.command('播放怕伤女孩')
+            self.service.search('怕伤女孩')
+            spell.assert_not_called()
 
     def test_unsupported_home_recording_is_not_a_miss(self):
         self.host.songs[0]["format"] = "wma"

@@ -255,6 +255,20 @@ class TestProtocolE2E(unittest.IsolatedAsyncioTestCase):
         finally:
             await ws.close()
 
+    async def test_model_fallback_ends_listening(self):
+        self.llm_provider.search_failed_reply = '对话模型尚未配置，请在管理中心设置。'
+        self.llm_provider.chunks_fn = lambda sid, messages: [self.llm_provider.search_failed_reply]
+        ws, sid = await self._connect('aa:bb:cc:dd:ee:01')
+        try:
+            await ws.send(json.dumps({'session_id': sid, 'type': 'listen', 'state': 'detect', 'text': '你好'}))
+            while True:
+                packet = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                if packet.get('state') == 'stop':
+                    self.assertTrue(packet.get('end_turn'))
+                    break
+        finally:
+            await ws.close()
+
     async def test_server_audio_device_room_context_and_opus_frames(self):
         ws, sid = await self._connect("02:76:74:00:00:01")
         try:

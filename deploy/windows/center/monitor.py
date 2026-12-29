@@ -60,7 +60,8 @@ class Monitor:
                     if name == 'bridge' and cfg['songloft']:
                         status = request(m.MUSIC + '/music/status', timeout=1)
                         music = {k: status.get(k) for k in ('library_tracks', 'library_ready', 'stale',
-                                 'netease_metadata_tracks', 'netease_live_search', 'playing', 'queue_length')}
+                                 'netease_metadata_tracks', 'netease_live_search', 'netease_speaker_cast',
+                                 'playing', 'queue_length')}
                         if not music['library_ready'] or music['stale']:
                             continue
                     elif name != 'bridge':
@@ -72,7 +73,8 @@ class Monitor:
                     row['state'] = 'unhealthy'
             if peer != self.last_peer:
                 self.last_peer, self.since = peer, now if peer else None
-            url = values()[0]
+            url, _, model_key = values(cfg)
+            missing = 'hermes' in required and not model_key and not m.model_endpoint(cfg)[1]
             metrics = None
             linked = local.enabled(cfg)
             if linked:
@@ -98,12 +100,24 @@ class Monitor:
             return dict(rows=rows, voice_mode=cfg.get('voice_mode', 'local'), running_mode=link.get('mode'),
                         voice_connected=link.get('connected'), song=self.song_check[1], song_process=metrics, song_linked=linked,
                         song_recover=linked and cfg.get('songloft_recover') is True,
-                        url=url, music=music, clients=clients,
+                        url=url, music=music, clients=clients, model_missing=missing,
                         peer=peer[1].ip if peer else None, connected=int(now - self.since) if peer else 0)
 
 
 # Never expose arbitrary raw log lines (voice, URLs, device IDs, paths and auth headers).
 EVENTS = [
+    ('sensevoice asr ready', 'SenseVoice 识别模型已就绪（不是唤醒事件）'),
+    ('ASR empty device=', '语音识别 · 没有识别到文字'),
+    ('ASR device=', '语音识别 · 已得到文字'),
+    ('turn done .*aborted=True', '对话被中断'), ('turn done .*aborted=False', '对话处理完成'),
+    ('触发唤醒:', '命中唤醒词'), ('唤醒处理失败', '唤醒处理失败'),
+    ('唤醒提示音调用成功', '唤醒提示音 · 音箱命令返回成功'), ('唤醒提示音调用失败', '唤醒提示音 · 音箱命令失败'),
+    ('等待用户说话', '正在等待说话'), ('没有识别到用户说的内容', '没有识别到内容，提示重说'),
+    ('我说：', '已收到识别文字'), ('小智：', '已收到回复文字'),
+    ('原生小爱 TTS 会话已开始', '回答播报 · 开始合成'), ('原生小爱 TTS 已生成', '回答播报 · 已生成音频'),
+    ('原生小爱 TTS 播放完成', '回答播报 · 报告播放完成'), ('原生小爱 TTS 合成失败', '回答播报 · 合成失败'),
+    ('原生小爱 TTS 播放失败', '回答播报 · 播放失败'), ('原生小爱 TTS 拒绝朗读', '回答播报 · 拒绝朗读'),
+    ('原生小爱 TTS 已中断', '回答播报 · 已中断'), ('已退出唤醒', '已退出唤醒'),
     ('traceback|exception|error|错误|失败', '错误 · 请在本机检查服务日志'),
     ('warn|警告|超时', '警告 · 服务报告异常或超时'),
     ('disconnected|已断开', '连接断开'), ('connected|已连接|connection open', '连接建立'),
@@ -115,6 +129,7 @@ EVENTS = [
 
 
 def diagnostics(name):
+    from .diagnostics import CLOCK
     path = m.RUN / f'{name}.log'
     if not path.is_file():
         return []
@@ -125,9 +140,23 @@ def diagnostics(name):
     for line in lines:
         event = next((text for pattern, text in EVENTS if re.search(pattern, line, re.I)), None)
         if event:
-            stamp = re.search(r'\b\d\d:\d\d:\d\d\b', line[:32])
-            result.append((stamp.group() if stamp else '--:--:--') + '  ' + event)
+            clock = CLOCK.match(line)
+            result.append((clock[1] if clock else '[原日志无时间]') + '  ' + event)
     return result[-60:]
+
+
+def stop_music():
+    proc = m.process('bridge')
+    cfg = m.settings()
+    if not cfg['songloft'] or not proc or not m.owns_ports(proc, 'bridge', cfg):
+        raise Problem('请先启动音乐桥接。')
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.post(m.MUSIC + '/music/control', json={'action': 'stop'},
+                                timeout=(1, 8), allow_redirects=False)
+    if response.status_code != 200 or response.json().get('handled') is not True:
+        raise Problem('停止播放未得到确认，请检查音箱连接。')
+    return {'message': '已发送停止音乐指令。'}
 
 
 def search(query):
@@ -137,6 +166,17 @@ def search(query):
         raise Problem('请先启动音乐桥接。')
     data = request(m.MUSIC + '/music/search?q=' + quote(query, safe=''), timeout=12)
     result = {k: data.get(k) for k in ('kind', 'count', 'source', 'notice', 'title', 'artist')}
+    from .diagnostics import METHODS, music_stages
+    result['stages'] = music_stages(data.get('stages'))
+    result['method'] = METHODS.get(str(data.get('method')), '')
+    correction = METHODS.get(str(data.get('correction')))
+    target = data.get('corrected_query')
+    if correction and isinstance(target, str) and re.fullmatch('[一-鿿a-zA-Z0-9]{2,80}', target):
+        result.update(correction=correction, corrected_query=target)
+    result['version'] = {'live': '现场版标签', 'plain': '无常见版本标记', 'studio': '录音室版标签',
+                         'special': '特殊版本标签'}.get(str(data.get('version')), '')
+    if result['version'] and isinstance(data.get('base_title'), str):
+        result['base_title'] = data['base_title'][:160]
     result['tracks'] = [{k: track.get(k) for k in ('title', 'artist', 'album', 'source')}
                         for track in data.get('tracks', [])[:10]]
     return result

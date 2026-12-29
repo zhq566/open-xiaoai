@@ -2,7 +2,7 @@ import threading
 import time
 
 from config import APP_CONFIG
-from xiaozhi.event import EventManager
+from xiaozhi.event import EventManager, guarded_player
 from xiaozhi.ref import get_xiaoai, set_vad
 from xiaozhi.services.audio.stream import MyAudio
 from xiaozhi.services.audio.vad.silero import Silero
@@ -162,9 +162,13 @@ class _VAD:
 
     def frame_threshold(self, position):
         """Speech threshold for the frame starting at input sample `position`."""
+        threshold = self.threshold
         if position is not None and position < getattr(get_xiaoai(), "echo_until", -1):
-            return self.echo_threshold
-        return self.threshold
+            threshold = max(threshold, self.echo_threshold)
+        player = guarded_player()
+        if player and player.playing:
+            threshold = max(threshold, 0.65)
+        return threshold
 
     def required_silence(self):
         """Silence (ms) that ends the current utterance."""

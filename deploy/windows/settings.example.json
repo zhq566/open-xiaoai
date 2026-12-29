@@ -21,7 +21,11 @@
   "output": "native_xiaomi",
   "auto_recover": false,
   "songloft": true,
+  "music_attenuation": 10,
+  "music_model_help": false,
+  "title_corrections": {"怕伤女孩": "帕莎女孩", "派摄女孩": "帕莎女孩"},
   "netease_metadata": true,
   "netease_live_search": false,
+  "netease_speaker_cast": false,
   "hermes_exe": ""
 }

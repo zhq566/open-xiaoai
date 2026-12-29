@@ -74,9 +74,9 @@ class MusicService:
 
     # ---- requests -------------------------------------------------------
 
-    def command(self, text):
+    def command(self, text, session=''):
         """A spoken request, from the xiaozhi provider."""
-        return self._answered(text, self._call(self.player.command(text, self.names)))
+        return self._answered(text, self._call(self.player.command(text, self.names, session)))
 
     def play_query(self, query):
         """Play what `query` finds ("" plays everything), for Hermes' tool."""
@@ -128,12 +128,26 @@ class MusicService:
         if self.settings.backend == "songloft":
             status.update(backend="songloft", stale=self.library.stale,
                           netease_metadata_tracks=self.library.online_count,
-                          netease_live_search=self.library.live_search)
+                          netease_live_search=self.library.live_search,
+                          netease_speaker_cast=self.library.speaker_cast)
         return status
 
     def search(self, query, limit=10):
-        found = self.library.resolve(query, shuffle=lambda tracks: None)
+        if self.settings.backend == 'songloft' and self.settings.voice_recovery:
+            found = self.library.assisted(query)
+        else:
+            found = self.library.resolve(query, shuffle=lambda tracks: None)
+        details = {}
+        if self.settings.backend == 'songloft':
+            from .catalogue_match import version_info
+            details = dict(stages=found.stages, method=found.method)
+            if found.correction:
+                details.update(correction=found.correction, corrected_query=found.corrected_query)
+            if len(found.tracks) == 1 and found.method != 'artist':
+                base, version = version_info(found.tracks[0].title)
+                details.update(base_title=base, version=version)
         return {
+            **details,
             "kind": found.kind, "artist": found.artist, "title": found.title,
             "missing_title": found.missing_title, "score": round(found.score, 2),
             "count": len(found.tracks),
@@ -149,11 +163,13 @@ class MusicService:
     # ---- conversation ---------------------------------------------------
 
     async def on_wake(self):
+        self.player.reset_turn()
         await self.player.duck()
 
     async def on_session_end(self):
         # An exit cancelled by a new conversation must not bring the music back.
         if not self.player.session_active():
+            self.player.reset_turn()
             await self.player.unduck()
 
 

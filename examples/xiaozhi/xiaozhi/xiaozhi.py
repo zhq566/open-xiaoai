@@ -291,6 +291,8 @@ class XiaoZhi:
             EventManager.on_tts_start(data.get("session_id"))
             self.schedule(lambda: self._handle_tts_start())
         elif state == "stop":
+            if data.get('end_turn') is True and APP_CONFIG.get('wakeup', {}).get('local_gateway'):
+                EventManager.request_end_after_reply()
             if self.tts_output_mode == "native_xiaomi":
                 self._native_finish_task = asyncio.create_task(
                     self._finish_native_tts(data.get("session_id"))

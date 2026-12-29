@@ -13,6 +13,7 @@ from . import HOST, PORT, URL
 from . import options
 import speaker_network as network
 from .monitor import Monitor, diagnostics, search
+from .diagnostics import LiveView, bridge_events
 from .supervisor import Supervisor, shortcut, startup
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -54,6 +55,10 @@ async def invalid(req, exc):
     # FastAPI's default response includes rejected inputs, which could be credentials.
     if req.url.path.startswith('/api/network/'):
         return error('请检查音箱接入操作和 IPv4 地址。', 422)
+    if req.url.path == '/api/check/model/current':
+        return error('请检查服务类型、模型 ID 和基础地址。远程须用 HTTPS，地址不要包含 /chat/completions 或 /models。', 422)
+    if any('title_corrections' in issue['loc'] for issue in exc.errors()):
+        return error('纠错词典最多 40 行，每项 2–32 个中英文字或数字。不要重复、串联或填写敏感信息。', 422)
     if any('keywords' in issue['loc'] for issue in exc.errors()):
         return error('请保留 1–16 个唤醒词，每个 2–24 个字符，仅限中文、英文和空格。', 422)
     return error('请检查小智地址、设备 ID、模型及语音参数。公网请使用 WSS / HTTPS。', 422)
@@ -94,7 +99,31 @@ def status():
 
 @app.get('/api/logs/{name}')
 def logs(name: Literal['hermes', 'gateway', 'bridge', 'center']):
-    return {'lines': supervisor.events if name == 'center' else diagnostics(name)}
+    result = {'lines': supervisor.events if name == 'center' else diagnostics(name)}
+    if name == 'bridge':
+        result['timeline'], result['audio'] = bridge_events()
+    return result
+
+
+live_view = LiveView()
+
+
+class Window(BaseModel, strict=True, extra='forbid'):
+    seconds: Literal[60, 180, 300]
+
+
+class Ticket(BaseModel, strict=True, extra='forbid'):
+    ticket: str = Field(pattern=r'^[A-Za-z0-9_-]{43}$')
+
+
+@app.post('/api/diagnostics/start')
+def start_diagnostics(data: Window):
+    return live_view.start(data.seconds)
+
+
+@app.post('/api/diagnostics/{action}')
+def read_diagnostics(action: Literal['read', 'stop'], data: Ticket):
+    return live_view.read(data.ticket, stop=action == 'stop')
 
 
 @app.post('/api/services/{action}')
@@ -146,13 +175,27 @@ def set_startup(action: Literal['on', 'off']):
         return {'enabled': startup(action == 'on')}
 
 
+@app.post('/api/check/model/current')
+def check_current_model(form: options.ModelCheck):
+    return {'message': options.check_model(form)}
+
+
 @app.post('/api/check/{kind}')
-def check(kind: Literal['songloft', 'deepseek', 'model', 'voice']):
+def check(kind: Literal['songloft', 'speaker', 'deepseek', 'model', 'voice']):
     return {'message': options.check(kind)}
 
 
 class Query(BaseModel):
     query: str = Field(min_length=1, max_length=100)
+
+
+@app.post('/api/music/stop')
+def stop_music():
+    if supervisor.busy:
+        raise options.Problem('请等待服务操作完成。')
+    with m.manager_lock():
+        from .monitor import stop_music as stop
+        return stop()
 
 
 @app.post('/api/search')

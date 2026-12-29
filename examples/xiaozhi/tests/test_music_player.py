@@ -192,6 +192,24 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.speaker.started()), 2)
         self.assertIsNot(self.player.current, first)
 
+    async def test_single_request_finishes_unless_repeat_one(self):
+        self.player.settings.voice_recovery = True
+        # The folder backend builds a longer queue. Songloft gives the player one track.
+        await self.player.play([self.player.library.tracks[0]])
+        self.assertEqual(len(self.player.queue), 1)
+        self.clock.now += 200
+        self.speaker.end(self.player.pid)
+        await self.settle()
+        self.assertFalse(self.player.playing)
+        self.assertEqual(len(self.speaker.started()), 1)
+        await self.player.command('继续播放')
+        await self.player.command('单曲循环')
+        self.clock.now += 200
+        self.speaker.end(self.player.pid)
+        await self.settle()
+        self.assertTrue(self.player.playing)
+        self.assertEqual(len(self.speaker.started()), 3)
+
     async def test_repeat_one_plays_the_same_song_again(self):
         await self.player.command("放梁静茹的歌")
         await self.player.command("单曲循环")

@@ -160,6 +160,8 @@ class _KWS:
             HEALTH.emit("kws_stale_hit", revision=revision)
         elif get_xiaozhi().device_state == DeviceState.SPEAKING:
             EventManager.barge_in(text, position)
+        elif position is not None and APP_CONFIG.get('music', {}).get('voice_recovery'):
+            await EventManager.wakeup(text, 'kws', position)
         else:
             await EventManager.wakeup(text, "kws")
 

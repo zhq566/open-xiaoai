@@ -11,7 +11,8 @@ async def before_wakeup(speaker, text, source):
     """
     if source == "kws":
         # 播放唤醒提示语
-        await speaker.play(text="你好主人，请问有什么吩咐？")
+        played = await speaker.play(text="你好主人")
+        print("唤醒提示音调用成功" if played else "唤醒提示音调用失败")
         # 返回 True 唤醒小智 AI
         return True
 
@@ -21,7 +22,7 @@ async def before_wakeup(speaker, text, source):
         # 等待 2 秒，让小爱 TTS 恢复可用
         await asyncio.sleep(2)
         # 播放唤醒提示语（如果你不使用自带的小爱 TTS，可以去掉上面的延时）
-        await speaker.play(text="小智来了，主人有什么吩咐？")
+        await speaker.play(text="你好主人")
         # 唤醒小智 AI
         return True
 
@@ -79,7 +80,7 @@ APP_CONFIG = {
         "short_utterance_silence": 1000,
         # 小七说完后只留这段时间避开余音，然后马上开始听（ms）
         "tts_end_guard_ms": 300,
-        # 说完后服务端多久没有识别结果，就提示重说并重新开始听（秒）
+        # 无识别结果的等待秒数。Windows 本地网关超时后静默退出，其他模式沿用重说提示。
         "no_reply_timeout": 5,
         "no_reply_prompt": "我没听清，再说一遍？",
     },

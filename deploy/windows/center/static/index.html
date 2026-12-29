@@ -93,6 +93,7 @@
             ><button data-tab="logs" class="link">查看日志 →</button>
           </div>
         </div>
+        <p class="banner" id="model-warning" hidden>Hermes 已保存的模型配置缺少 API 密钥。请在「配置管理 → Hermes Agent」中填写、验证并保存，然后全部重启。唤醒与本地点歌无需模型。</p>
         <p class="note" id="mode-note"></p>
         <div class="split">
           <article>
@@ -146,7 +147,7 @@
         <div class="title">
           <div>
             <h1>音乐测试</h1>
-            <p>搜索不会改变播放队列。请仅输入歌名和歌手。</p>
+            <p>输入「歌手的歌名」即可查看版本和匹配过程，不会开始播放或改变队列。</p>
           </div>
           <a id="songlink" target="_blank" rel="noreferrer">打开 Songloft ↗</a>
         </div>
@@ -158,11 +159,13 @@
               required
               id="query"
               maxlength="100"
-              placeholder="搜索歌名或歌手"
+              placeholder="例如：王力宏的改变自己"
               aria-label="歌名或歌手"
             /><button class="primary">搜索</button>
           </form>
           <div id="results" aria-live="polite"></div>
+          <button type="button" id="stop-music">停止音箱音乐</button>
+          <p id="stop-result" role="status"></p>
         </article>
         <div class="split">
           <article>
@@ -176,7 +179,7 @@
           <article>
             <h2>曲库连接</h2>
             <p>
-              检查已保存的 Songloft 令牌能否读取曲库。网易云仅显示匹配信息，请在已登录的播放器中验证播放。
+              搜索预览不会播放或投放。可在配置管理中检查 Songloft 的受管音箱；此处停止按钮只控制家庭曲库播放。
             </p>
             <button data-check="songloft">测试曲库连接</button>
             <p class="check-result" role="status"></p>
@@ -257,6 +260,18 @@
               <p>开启后将自动包含已同步歌单，并可能发送音乐关键词至插件。</p>
               <button type="button" data-check="songloft">验证已保存的令牌</button>
               <p class="check-result" role="status"></p>
+              <label class="toggle">实时命中后投放到 Songloft 音箱<input name="netease_speaker_cast" type="checkbox" role="switch" /></label>
+              <p>需本地智能、启用 Songloft 和联网检索。请先确认智能音箱插件（MIoT）只管理目标音箱且没有分组。投放可能替换该音箱当前播放，停止投放请用 Songloft。</p>
+              <button type="button" data-check="speaker">检查投放音箱</button>
+              <p class="check-result" role="status"></p>
+              <label>家庭音乐降音量 / dB（0–24）<input name="music_attenuation" type="number" min="0" max="24" required /></label>
+              <p>默认 10。数值越大音乐越轻，不影响系统音量。播放中唤醒后直接说“停止播放”或“关机”。</p>
+              <label>本地点歌纠错词典（误识别=正确歌名）
+                <textarea name="title_corrections" rows="4" placeholder="每行一组，可清空"></textarea>
+              </label>
+              <p>最多 40 组。近音建议需要确认播放；补充歌名可说“歌名是…”，补充歌手可说“歌手是…”。</p>
+              <label class="toggle">允许模型辅助纠错<input name="music_model_help" type="checkbox" role="switch" /></label>
+              <p>仅本地智能模式。开启后桥接会使用所配置模型的凭据，将未命中的中文歌名交给该模型纠错，可能联网计费。不会发送音频或歌单。</p>
             </article>
             <article id="settings-bridge" tabindex="-1">
               <h2>Open-XiaoAI Bridge · 唤醒与对话</h2>
@@ -330,10 +345,10 @@
                 </p>
               </div>
               <label>模型名称 / ID<input name="model" maxlength="160" required /></label>
-              <label>API 密钥<input type="password" autocomplete="new-password" name="key" /></label>
-              <p id="key-hint"></p>
-              <p>仅向已保存的服务查询模型列表，不发起对话。</p>
-              <button type="button" data-check="model">验证已保存的模型连接</button>
+              <label>API 密钥<input type="password" autocomplete="new-password" name="key" maxlength="4096" aria-describedby="key-hint" /></label>
+              <p id="key-hint" role="status"></p>
+              <p>请先确认服务地址可信。验证只向当前服务查询模型列表，不发起对话，也不保存。保存后请在概览中「全部重启」。</p>
+              <button type="button" data-check="model">验证当前模型连接</button>
               <p class="check-result" role="status"></p>
             </article>
             <article>
@@ -375,15 +390,37 @@
         <div class="title">
           <div>
             <h1>运行日志</h1>
-            <p>仅展示脱敏事件，不显示原始会话、地址、凭据或音频内容。</p>
+            <p>默认仅显示事件。排查唤醒请选择 Open-XiaoAI，排查识别请选择 Voice Gateway。</p>
           </div>
           <select id="logname" aria-label="日志来源">
-            <option value="center">管理中心</option>
-            <option value="hermes">Hermes Agent</option>
-            <option value="gateway">Voice Gateway</option>
             <option value="bridge">Open-XiaoAI</option>
+            <option value="gateway">Voice Gateway</option>
+            <option value="hermes">Hermes Agent</option>
+            <option value="center">管理中心</option>
           </select>
         </div>
+        <article id="wake-panel" hidden>
+          <h2>唤醒与音频</h2>
+          <p id="audio-level" role="status"></p>
+          <small>音频统计约每 10 秒更新。RMS 表示音量大小，峰值为 0 表示全静音。模型就绪不等于命中唤醒词。</small>
+          <pre id="wake-events" aria-label="桥接事件时间线"></pre>
+          <small>本次启动及最近一小时可用的健康事件，最多 80 条。时间为电脑本地时间。</small>
+        </article>
+        <article id="live-panel">
+          <h2>限时会话诊断 · 仅本机</h2>
+          <p>只显示开启后新出现的唤醒词、识别文字、点歌请求、回复片段和局域网地址。敏感内容尽量隐藏，请勿说出密码或验证码。诊断不读取密钥明文、不录制或回放原音。</p>
+          <div class="buttons">
+            <select id="live-duration" aria-label="诊断时长">
+              <option value="60">1 分钟</option><option value="180">3 分钟</option><option value="300">5 分钟</option>
+            </select>
+            <button id="live-start">开启限时诊断</button>
+            <button id="live-stop" class="warn" hidden>停止并清空</button>
+          </div>
+          <p id="live-status" role="status">已关闭。到期或离开本页会清空显示，不删除原服务日志。</p>
+          <small id="live-address"></small>
+          <pre id="live-text" aria-label="限时诊断结果" hidden></pre>
+        </article>
+        <h2>服务事件 · 脱敏</h2>
         <pre id="events"></pre>
       </section>
       <footer>OPEN-XIAOAI &nbsp; / &nbsp; WINDOWS <span>仅限本机访问</span></footer>

@@ -46,6 +46,19 @@ class ManagerTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn('secret', path.read_text('utf-8'))
 
+    def test_music_spelling_opt_in_and_missing_model_flag(self):
+        env = lambda name: m.command(name, self.cfg, 'session-only')[1]
+        self.assertNotIn('XIAOAI_SPELL_KEY', env('bridge'))
+        self.cfg.update(music_model_help=True)
+        self.assertEqual(env('bridge')['XIAOAI_SPELL_KEY'], 'test-model-secret')
+        self.assertNotIn('XIAOAI_SPELL_KEY', env('gateway'))
+        self.assertEqual(env('gateway')['XIAOAI_MODEL_MISSING'], '0')
+        with patch.object(m, 'model_key', return_value=''):
+            self.assertEqual(env('gateway')['XIAOAI_MODEL_MISSING'], '1')
+            self.assertNotIn('XIAOAI_SPELL_KEY', env('bridge'))
+        self.cfg.update(voice_mode='official')
+        self.assertNotIn('XIAOAI_SPELL_KEY', env('bridge'))
+
     def test_openai_compatible_profile_and_isolated_key(self):
         url = 'https://proxy.example.org/v1'
         self.cfg.update(model_provider='openai_compatible', model_base_url=url, model='org/example:latest')

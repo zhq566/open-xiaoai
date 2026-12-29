@@ -29,6 +29,48 @@ class CenterTests(unittest.TestCase):
         self.cfg = m.settings()
         self.body = dict(**options.current(self.cfg).model_dump(), url='http://localhost:58091')
 
+    def test_music_options_validate_and_clear(self):
+        self.assertEqual(self.body['title_corrections']['怕伤女孩'], '帕莎女孩')
+        self.assertFalse(self.body['music_model_help'])
+        for changes in (dict(music_attenuation=-1), dict(music_attenuation=25),
+                        dict(title_corrections={'云朵': '晴空', '晴空': '远方'}),
+                        dict(title_corrections={'密码': '123456'}), dict(title_corrections={'云朵': 'http://test'})):
+            with self.assertRaises(ValidationError):
+                options.Change(**(self.body | changes))
+        saved = options.save(options.Change(**(self.body | dict(title_corrections={}, music_attenuation=12))))
+        self.assertTrue(saved['pending'])
+        self.assertEqual(saved['title_corrections'], {})
+        self.assertEqual(saved['music_attenuation'], 12)
+
+    def test_speaker_cast_is_opt_in_and_scoped(self):
+        self.assertFalse(self.body['netease_speaker_cast'])
+        body = self.body | dict(songloft=True, netease_live_search=True, netease_speaker_cast=True)
+        self.assertTrue(options.save(options.Change(**body))['netease_speaker_cast'])
+        for disabled in (dict(songloft=False), dict(netease_live_search=False), dict(voice_mode='official')):
+            self.assertFalse(options.save(options.Change(**(body | disabled)))['netease_speaker_cast'])
+        with self.assertRaises(options.Problem):
+            options.save(options.Change(**(body | dict(url='https://other.example.org', token='new'))))
+
+    def test_speaker_check_reads_only_saved_devices(self):
+        speaker = dict(type='speaker', available=True, name='private-name')
+        with patch.object(options, 'request', return_value={'devices': [speaker]}) as get:
+            self.assertNotIn('private', options.check('speaker'))
+            get.assert_called_once_with(self.body['url'] + '/api/v1/media-players', 'sample-library')
+            for rows in ([], [None], [speaker, speaker], [dict(speaker, available=False)], [dict(speaker, type='group')]):
+                get.return_value = {'devices': rows}
+                with self.assertRaises(options.Problem):
+                    options.check('speaker')
+
+    def test_stop_only_calls_fixed_music_control_and_hides_queue(self):
+        with (patch.object(m, 'process', return_value=Mock()), patch.object(m, 'owns_ports', return_value=True),
+              patch.object(monitor.requests, 'Session') as session):
+            post = session.return_value.__enter__.return_value.post
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {'handled': True, 'status': {'track': 'private'}}
+            self.assertNotIn('private', str(monitor.stop_music()))
+            post.assert_called_once_with(m.MUSIC + '/music/control', json={'action': 'stop'},
+                                         timeout=(1, 8), allow_redirects=False)
+
     def test_blank_credentials_preserve_values_and_hidden_settings(self):
         self.cfg['hermes_exe'] = 'preserved.exe'
         options.paths()[2].write_text(json.dumps(self.cfg))
@@ -115,6 +157,76 @@ class CenterTests(unittest.TestCase):
         with patch.object(options, 'request', return_value={'data': []}) as request:
             self.assertIn('未找到', options.check('model'))
             request.assert_called_once_with('http://localhost:11434/v1/models', '', timeout=8)
+
+    def test_check_unsaved_model_only_uses_form_without_writing(self):
+        before = {p: p.read_bytes() for p in options.paths() if p.exists()}
+        base = 'https://models.example.org/v1'
+        form = options.ModelCheck(model_provider='openai_compatible', model_base_url=base + '/',
+                                  model='org/test:7b', key=' draft-only ')
+        with patch.object(options, 'request', return_value={'data': [{'id': form.model}]}) as get:
+            result = options.check_model(form)
+            get.assert_called_once_with(base + '/models', 'draft-only', timeout=8)
+        self.assertIn('尚未保存', result)
+        self.assertIn('包含', result)
+        self.assertNotIn('draft-only', result + repr(form))
+        self.assertEqual(before, {p: p.read_bytes() for p in options.paths() if p.exists()})
+        self.assertFalse((m.RUN / 'pending-restart').exists())
+
+    def test_model_check_reuses_only_active_provider_and_exact_base(self):
+        base = 'https://models.example.org/v1'
+        fields = dict(model_provider='openai_compatible', model_base_url=base, model='test')
+        options.save(options.Change(**(self.body | fields), key='bound-only'))
+        with patch.object(options, 'request', return_value={'data': []}) as get:
+            result = options.check_model(options.ModelCheck(**(fields | dict(model_base_url=base + '/'))))
+            self.assertIn('已保存', result)
+            self.assertIn('未找到', result)
+            get.assert_called_once_with(base + '/models', 'bound-only', timeout=8)
+            get.reset_mock()
+            for other in (dict(model_base_url=base + '/other'), dict(model_provider='deepseek')):
+                with self.assertRaisesRegex(options.Problem, '请填写'):
+                    options.check_model(options.ModelCheck(**(fields | other)))
+            get.assert_not_called()
+            options.check_model(options.ModelCheck(**(fields | dict(model_base_url='http://localhost:11434/v1'))))
+            get.assert_called_once_with('http://localhost:11434/v1/models', '', timeout=8)
+            get.reset_mock()
+            options.check_model(options.ModelCheck(model_provider='deepseek', model_base_url=base,
+                                                   model='test', key='explicit-only'))
+            get.assert_called_once_with('https://api.deepseek.com/models', 'explicit-only', timeout=8)
+        options.save(options.Change(**self.body))
+        with patch.object(options, 'request') as get, self.assertRaises(options.Problem):
+            options.check_model(options.ModelCheck(**fields))
+        get.assert_not_called()
+
+    def test_model_check_invalid_input_never_contacts_service(self):
+        fields = dict(model_provider='openai_compatible', model_base_url='https://models.example.org/v1', model='test')
+        with patch.object(options, 'request') as get:
+            for other in (dict(model_base_url='http://models.example.org'), dict(model=''), dict(token='other'),
+                          dict(voice_token='other'), dict(model_base_url='https://models.example.org/models')):
+                with self.assertRaises(ValidationError):
+                    options.check_model(options.ModelCheck(**(fields | other)))
+            for key in ('', 'invalid key', 'x' * 4097):
+                with self.assertRaises(options.Problem):
+                    options.check_model(options.ModelCheck(**fields, key=key))
+            get.assert_not_called()
+
+    def test_model_check_safe_http_errors(self):
+        form = options.ModelCheck(model_provider='deepseek', model='test', key='draft-only')
+        with patch.object(options.requests, 'Session') as factory:
+            session = factory.return_value.__enter__.return_value
+            response = session.get.return_value.__enter__.return_value
+            for status, message in ((401, '认证失败'), (403, '认证失败'), (404, '/models'), (405, '/models'),
+                                    (302, 'HTTP 302'), (500, 'HTTP 500'), (200, '未收到兼容')):
+                response.status_code = status
+                response.json.return_value = {'error': 'draft-only'}
+                with self.assertRaisesRegex(options.Problem, message) as raised:
+                    options.check_model(form)
+                self.assertNotIn('draft-only', str(raised.exception))
+                self.assertFalse(session.trust_env)
+                self.assertFalse(session.get.call_args.kwargs['allow_redirects'])
+            session.get.side_effect = options.requests.Timeout('draft-only')
+            with self.assertRaisesRegex(options.Problem, '无法连接') as raised:
+                options.check_model(form)
+            self.assertNotIn('draft-only', str(raised.exception))
 
     def test_interactive_script_selection(self):
         from center import script_picker as picker
