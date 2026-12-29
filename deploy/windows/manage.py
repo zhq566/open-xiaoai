@@ -12,11 +12,13 @@ import socket
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 import urllib.request
 
 from dotenv import dotenv_values
 import psutil
 import yaml
+import voice_route
 
 HERE = Path(__file__).resolve().parent
 DEPLOY = HERE.parent
@@ -38,7 +40,54 @@ def settings():
     return cfg
 
 
+def services(cfg):
+    return tuple(PORTS) if cfg.get('voice_mode', 'local') == 'local' else ('bridge',)
+
+
+def voice_link(proc):
+    if not proc:
+        return {}
+    try:
+        file = RUN / 'voice-link.json'
+        link = json.loads(file.read_text('ascii'))
+        if file.stat().st_mtime >= proc.create_time() and link['pid'] in {proc.pid, *(p.pid for p in proc.children(recursive=True))}:
+            return link
+    except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+        pass
+    return {}
+
+
+def model_endpoint(cfg):
+    if cfg.get('model_provider', 'deepseek') == 'deepseek':
+        return 'https://api.deepseek.com', False
+    if cfg['model_provider'] != 'openai_compatible':
+        raise ValueError('Unsupported model provider')
+    url = cfg.get('model_base_url', '').strip().rstrip('/')
+    parts = urlsplit(url)
+    loopback = parts.hostname in ('127.0.0.1', 'localhost', '::1')
+    if (not parts.hostname or parts.username is not None or parts.port == 0
+            or not (parts.scheme == 'https' or (loopback and parts.scheme == 'http'))
+            or any(ch in url for ch in ('?', '#', '\\', '$', '{', '}'))
+            or any(ord(ch) < 33 or ord(ch) == 127 for ch in url)
+            or url.lower().endswith(('/chat/completions', '/models', '/responses'))):
+        raise ValueError('Invalid model base URL')
+    return url, loopback
+
+
+def model_key(cfg):
+    data = dotenv_values(HERE / '.env', encoding='utf-8-sig', interpolate=False)
+    if cfg.get('model_provider') == 'openai_compatible':
+        # Never use a global OpenAI key for an endpoint supplied by the panel.
+        if data.get('XIAOAI_OPENAI_BASE_URL') != model_endpoint(cfg)[0]:
+            return ''
+        return (data.get('XIAOAI_OPENAI_API_KEY') or '').strip()
+    return (os.getenv('DEEPSEEK_API_KEY') or data.get('DEEPSEEK_API_KEY') or '').strip()
+
+
 def configure(cfg):
+    voice_route.endpoints(cfg)
+    if 'hermes' not in services(cfg):
+        return
     PROFILE.mkdir(exist_ok=True)
     (PROFILE / '.no-bundled-skills').touch()
     # Only copy the voice agent policy, not the upstream owner's devices, prompts or other integrations.
@@ -46,8 +95,14 @@ def configure(cfg):
     source = yaml.safe_load((seed / 'config.yaml').read_text(encoding='utf-8'))
     mcp = source['mcp_servers']['xiaoqi_music']
     mcp.update(command=str(RUN / 'gateway/Scripts/python.exe'), cwd=str(seed / 'mcp'), env={'MUSIC_URL': MUSIC})
+    url, loopback = model_endpoint(cfg)
+    model = {'provider': 'deepseek', 'default': cfg['model']}
+    if cfg.get('model_provider') == 'openai_compatible':
+        if not loopback and not model_key(cfg):
+            raise ValueError('Missing API key for the configured model endpoint.')
+        model.update(provider='custom', base_url=url, api_mode='chat_completions')
     profile = {
-        'model': {'provider': 'deepseek', 'default': cfg['model']},
+        'model': model,
         'agent': source['agent'],
         'platform_toolsets': {'api_server': ['memory', 'session_search',
                                              'xiaoqi_music' if cfg['songloft'] else 'no_mcp']},
@@ -75,22 +130,30 @@ def configure(cfg):
 def command(name, cfg, key):
     env = os.environ.copy()
     for var in ('DEEPSEEK_API_KEY', 'HASS_URL', 'HASS_TOKEN', 'SONGLOFT_TOKEN', 'SONGLOFT_URL',
-                'API_SERVER_KEY', 'XIAOQI_HERMES_API_KEY', 'HERMES_HOME'):
+                'API_SERVER_KEY', 'XIAOQI_HERMES_API_KEY', 'HERMES_HOME', 'OPENAI_API_KEY',
+                'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL',
+                'XIAOAI_OPENAI_API_KEY', 'XIAOAI_OPENAI_BASE_URL', 'DEEPSEEK_BASE_URL',
+                'XIAOAI_VOICE_WS', 'XIAOAI_VOICE_TOKEN'):
         env.pop(var, None)
     env.update(PYTHONUTF8='1', PYTHONUNBUFFERED='1', NO_PROXY='127.0.0.1,localhost')
     if name == 'hermes':
         program = cfg['hermes_exe'] or Path(os.environ['LOCALAPPDATA']) / 'hermes/bin/hermes.exe'
         env.update(HERMES_HOME=str(PROFILE), API_SERVER_ENABLED='true', API_SERVER_HOST='127.0.0.1',
                    API_SERVER_PORT='8642', API_SERVER_MODEL_NAME='xiaoqi-home', API_SERVER_KEY=key)
-        model_key = os.getenv('DEEPSEEK_API_KEY') or dotenv_values(
-            HERE / '.env', encoding='utf-8-sig', interpolate=False).get('DEEPSEEK_API_KEY')
-        if model_key:
-            env['DEEPSEEK_API_KEY'] = model_key
+        credential = model_key(cfg)
+        if cfg.get('model_provider') == 'openai_compatible':
+            base, loopback = model_endpoint(cfg)
+            if not credential and not loopback:
+                raise ValueError('Missing API key for the configured model endpoint.')
+            env.update(OPENAI_BASE_URL=base, OPENAI_API_KEY=credential or 'local-no-key')
+        elif credential:
+            env['DEEPSEEK_API_KEY'] = credential
         else:
             print('DeepSeek key missing: model chat is not configured.')
         return [str(program), 'gateway', 'run'], env
+    server_audio = 'gateway' not in services(cfg) or cfg.get('output') == 'edge'
     env.update(PATH=str(RUN) + os.pathsep + env['PATH'],
-               XIAOZHI_TTS_OUTPUT_MODE='sherpa' if cfg.get('output') == 'edge' else 'native_xiaomi')
+               XIAOZHI_TTS_OUTPUT_MODE='sherpa' if server_audio else 'native_xiaomi')
     if name == 'gateway':
         env['XIAOQI_HERMES_API_KEY'] = key
     else:
@@ -216,10 +279,11 @@ def stop(names):
 
 
 def start(cfg, bridge_only=False):
-    names = ('bridge',) if bridge_only else tuple(PORTS)
-    if any(process(name) for name in names):
+    voice_route.endpoints(cfg)
+    names = ('bridge',) if bridge_only else services(cfg)
+    if any(process(name) for name in (names if bridge_only else PORTS)):
         raise RuntimeError('Services are already running; use status or restart.')
-    if bridge_only:
+    if bridge_only and 'gateway' in services(cfg):
         for name in ('hermes', 'gateway'):
             proc = process(name)
             if not proc or not owns_ports(proc, name, cfg) or not ready(name, cfg):
@@ -281,7 +345,13 @@ def main():
         run_action(action)
 
 
-def run_action(action):
+def run_action(action, *, prerequisite=True):
+    if action in ('start', 'restart', 'bridge-start', 'bridge-restart'):
+        cfg = settings()
+        voice_route.endpoints(cfg)
+        if prerequisite:
+            import songloft_host
+            songloft_host.ensure(cfg, DEPLOY, RUN)
     # Both the web panel and batch files record intentional stops for the watchdog.
     paused = RUN / 'manual-stop'
     if action in ('stop', 'restart', 'bridge-stop', 'bridge-restart'):
@@ -297,6 +367,9 @@ def run_action(action):
     elif action == 'status':
         for name in PORTS:
             proc = process(name)
+            if not proc and name not in services(cfg):
+                print(name, 'not required')
+                continue
             ok = proc and owns_ports(proc, name, cfg) and ready(name, cfg)
             print(name, 'ready' if ok else 'unhealthy' if proc else 'stopped')
     else:

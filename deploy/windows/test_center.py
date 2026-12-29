@@ -72,6 +72,147 @@ class CenterTests(unittest.TestCase):
             options.save(options.Change(**(self.body | dict(token='replace', key='replace', model='test'))))
         self.assertEqual(before, [path.read_bytes() for path in options.paths()])
 
+    def test_wake_defaults_are_editable_but_not_empty(self):
+        self.assertEqual(options.public()['keywords'], options.WORD_DEFAULTS['keywords'])
+        for words in ([], ['   '], ['好'], ['你好小七'] * 17):
+            with self.assertRaises(ValidationError):
+                options.Change(**(self.body | dict(keywords=words)))
+        last = options.WORD_DEFAULTS['keywords'][:1]
+        options.save(options.Change(**(self.body | dict(keywords=last))))
+        self.assertEqual(options.public()['keywords'], last)
+        self.assertEqual(m.settings()['keywords'], last)
+        self.assertTrue(options.public()['pending'])
+
+    def test_compatible_endpoint_key_is_bound_and_separate(self):
+        base = 'https://proxy.example.org/llm/v1'
+        body = self.body | dict(model_provider='openai_compatible', model_base_url=base + '/', model='org/model:7b')
+        with self.assertRaises(options.Problem):
+            options.save(options.Change(**body))
+        saved = options.save(options.Change(**body, key='test-custom-only'))
+        self.assertTrue(saved['has_key'] and saved['pending'])
+        self.assertEqual(saved['model_base_url'], base)
+        self.assertNotIn('test-custom-only', str(saved))
+        self.assertNotIn('test-custom-only', options.paths()[2].read_text('utf8'))
+        options.save(options.Change(**body))
+        with patch.object(options, 'request', return_value={'data': [{'id': body['model']}]}) as request:
+            self.assertIn('包含', options.check('model'))
+            request.assert_called_once_with(base + '/models', 'test-custom-only', timeout=8)
+        with self.assertRaises(options.Problem):
+            options.save(options.Change(**(body | dict(model_base_url=base + '/other'))))
+        with patch.dict(os.environ, OPENAI_API_KEY='system-key'):
+            self.assertFalse(m.model_key(m.settings() | dict(model_base_url=base + '/other')))
+        options.save(options.Change(**self.body))
+        self.assertEqual(options.values()[2], 'sample-model')
+
+    def test_compatible_local_keyless_and_invalid_address(self):
+        body = self.body | dict(model_provider='openai_compatible', model='local:7b')
+        for base in ('', 'http://other.example.com/v1', 'http://localhost:0', 'https://me:key@host/v1',
+                     'https://host/v1/chat/completions', 'https://host/v1?key=secret', 'https://host/v1#frag'):
+            with self.assertRaises(ValidationError):
+                options.Change(**(body | dict(model_base_url=base)))
+        saved = options.save(options.Change(**(body | dict(model_base_url='http://localhost:11434/v1'))))
+        self.assertFalse(saved['has_key'])
+        with patch.object(options, 'request', return_value={'data': []}) as request:
+            self.assertIn('未找到', options.check('model'))
+            request.assert_called_once_with('http://localhost:11434/v1/models', '', timeout=8)
+
+    def test_interactive_script_selection(self):
+        from center import script_picker as picker
+        import songloft_host as host
+        script = m.RUN.resolve() / 'start.bat'
+        script.touch()
+        script.with_name(host.EXE).touch()
+        with patch.object(picker, '_choice', None), patch.object(picker, '_browse', return_value=str(script)) as browse:
+            with self.assertRaises(options.Problem):
+                options.save(options.Change(**self.body, script_choice='not-issued'))
+            if sys.platform != 'win32':
+                self.skipTest('Windows script paths')
+            choice = picker.pick()
+            self.assertFalse(m.settings()['songloft_script'])
+            change = options.Change(**self.body, script_choice=choice['script_choice'])
+            saved = options.save(change)
+            self.assertEqual(Path(saved['songloft_script']), script)
+            self.assertFalse(saved['pending'])
+            self.assertNotIn('script_choice', m.settings())
+            browse.return_value = None
+            self.assertTrue(picker.pick()['cancelled'])
+            self.assertEqual(Path(m.settings()['songloft_script']), script)
+            with patch.object(picker.time, 'monotonic', return_value=picker._choice[1] + 1):
+                with self.assertRaises(options.Problem):
+                    options.save(change)
+            script.write_bytes(b'changed')
+            with self.assertRaises(options.Problem):
+                options.save(change)
+
+    def test_voice_mode_token_and_device_isolation(self):
+        import voice_route as route
+        ws = 'wss://example.org/xiaozhi/v1/'
+        body = self.body | dict(voice_mode='custom', voice_ws=ws, voice_ota='https://example.org/ota/')
+        result = options.save(options.Change(**body, voice_token='test-voice-only', key='test-model-only'))
+        self.assertTrue(result['pending'] and result['has_voice_token'])
+        self.assertNotIn('test-voice-only', str(result))
+        self.assertNotIn('test-voice-only', options.paths()[2].read_text('utf8'))
+        self.assertEqual(m.model_key(m.settings()), 'test-model-only')
+        custom = route.network(m.settings(), m.HERE, m.RUN)
+        self.assertEqual(custom['WEBSOCKET_ACCESS_TOKEN'], 'test-voice-only')
+        self.assertEqual(custom['WEBSOCKET_URL'], ws)
+        self.assertEqual(custom['DEVICE_ID'], route.device_id(m.settings(), m.RUN))
+        options.save(options.Change(**(self.body | dict(voice_mode='official', voice_ws=ws))))
+        official = route.network(m.settings(), m.HERE, m.RUN)
+        self.assertEqual(official['WEBSOCKET_URL'], route.OFFICIAL)
+        self.assertEqual(official['OTA_URL'], route.OFFICIAL_OTA)
+        self.assertFalse(official['WEBSOCKET_ACCESS_TOKEN'])
+        options.save(options.Change(**self.body))
+        local = route.network(m.settings(), m.HERE, m.RUN)
+        self.assertFalse(local['WEBSOCKET_ACCESS_TOKEN'] or local['OTA_URL'])
+        self.assertEqual(len({x['DEVICE_ID'] for x in (local, custom, official)}), 3)
+        options.save(options.Change(**body))
+        self.assertEqual(route.credential(m.settings(), m.HERE), 'test-voice-only')
+        body['voice_ws'] = 'ws://192.168.0.2:8000/xiaozhi/v1/'
+        self.assertFalse(options.save(options.Change(**body))['has_voice_token'])
+        self.assertFalse(route.credential(m.settings(), m.HERE))
+        self.assertNotEqual(custom['DEVICE_ID'], route.device_id(m.settings(), m.RUN))
+        options.save(options.Change(**body, voice_token='replace-me'))
+        self.assertFalse(options.save(options.Change(**body, clear_voice_token=True))['has_voice_token'])
+
+    def test_voice_input_validation(self):
+        body = self.body | dict(voice_mode='custom', voice_ws='wss://example.org/v1/')
+        for ws in ('', 'ws://public.example.org/v1/', 'ws://8.8.8.8/', 'wss://user:key@host/',
+                   'wss://example.org/?key=test', 'https://example.org/v1', 'file:///x'):
+            with self.assertRaises(ValidationError):
+                options.Change(**(body | dict(voice_ws=ws)))
+        for fields in (dict(voice_mode='unknown'), dict(voice_device='bad'), dict(voice_ota='ws://host')):
+            with self.assertRaises(ValidationError):
+                options.Change(**(body | fields))
+        with self.assertRaises(options.Problem):
+            options.save(options.Change(**self.body, voice_token='must-not-leak'))
+
+    def test_external_voice_lifecycle(self):
+        cfg = self.cfg | dict(voice_mode='official', auto_recover=True)
+        worker = supervisor.Supervisor()
+        worker.submit = Mock()
+        with patch.object(m, 'settings', return_value=cfg), patch.object(m, 'process', return_value=None) as process, \
+                patch.object(m, 'run_action') as run, patch.object(m, 'stop') as stop:
+            worker.lock.acquire()
+            worker._run('login')
+            run.assert_called_once_with('start', prerequisite=False)
+            stop.assert_not_called()
+            rows = monitor.Monitor().snapshot()['rows']
+            self.assertEqual([r['state'] for r in rows], ['unused', 'unused', 'stopped'])
+            self.assertEqual([r['name'] for r in rows if r['required']], ['bridge'])
+            process.side_effect = lambda n: True if n == 'bridge' else None
+            worker.due = 0
+            worker.tick()
+            worker.submit.assert_not_called()
+            process.side_effect = None
+            worker.due = 0
+            worker.tick()
+            worker.submit.assert_called_once_with('recover')
+            (m.RUN / 'pending-restart').touch()
+            worker.due = 0
+            worker.tick()
+            worker.submit.assert_called_once()
+
     def test_diagnostics_only_show_event_types(self):
         (m.RUN / 'bridge.log').write_text('11:01:03 ERROR secret\n歌曲 secret\nready token=secret', encoding='utf8')
         events = monitor.diagnostics('bridge')

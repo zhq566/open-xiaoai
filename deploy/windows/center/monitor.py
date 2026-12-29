@@ -8,6 +8,7 @@ import psutil
 import requests
 
 import manage as m
+import songloft_host as local
 from .options import request, values, Problem
 
 
@@ -26,13 +27,20 @@ class Monitor:
             rows = []
             peer, music, clients = None, {}, 0
             samples = {}
+            link = {}
+            required = m.services(cfg)
             for name in m.PORTS:
                 row = dict(name=name, ports=m.required_ports(name, cfg), state='stopped', cpu=0, mb=0, seconds=0)
+                row['required'] = name in required
                 rows.append(row)
                 try:
                     proc = m.process(name)
                     if not proc:
+                        if not row['required']:
+                            row['state'] = 'unused'
                         continue
+                    if name == 'bridge':
+                        link = m.voice_link(proc)
                     row.update(state='unhealthy', seconds=max(0, int(now - proc.create_time())))
                     for p in [proc, *proc.children(recursive=True)]:
                         try:
@@ -62,18 +70,35 @@ class Monitor:
                     row['state'] = 'ready'
                 except (psutil.Error, OSError, ValueError, Problem, RuntimeError):
                     row['state'] = 'unhealthy'
-            self.samples = samples
             if peer != self.last_peer:
                 self.last_peer, self.since = peer, now if peer else None
             url = values()[0]
-            if now >= self.song_check[0] or getattr(self, 'url', None) != url:
+            metrics = None
+            linked = local.enabled(cfg)
+            if linked:
+                try:
+                    proc, listening = local.inspect(local.trusted_script(cfg), local.local_port(url))
+                    if listening:
+                        identity = (proc.pid, proc.create_time())
+                        samples[identity] = sample = self.samples.get(identity, proc)
+                        metrics = dict(cpu=round(sample.cpu_percent() / (psutil.cpu_count() or 1), 1),
+                                       mb=round(sample.memory_info().rss / 1048576),
+                                       seconds=max(0, int(now - identity[1])))
+                except (local.StartupError, psutil.Error, OSError, ValueError):
+                    pass
+                self.song_check = (0, bool(metrics and local.version_ready(url)))
+            elif now >= self.song_check[0] or getattr(self, 'url', None) != url:
                 self.url = url
                 try:
                     ok = bool(url and isinstance(request(url + '/api/v1/version', timeout=2), dict))
                 except (requests.RequestException, Problem, ValueError):
                     ok = False
                 self.song_check = (now + 20, ok)
-            return dict(rows=rows, song=self.song_check[1], url=url, music=music, clients=clients,
+            self.samples = samples
+            return dict(rows=rows, voice_mode=cfg.get('voice_mode', 'local'), running_mode=link.get('mode'),
+                        voice_connected=link.get('connected'), song=self.song_check[1], song_process=metrics, song_linked=linked,
+                        song_recover=linked and cfg.get('songloft_recover') is True,
+                        url=url, music=music, clients=clients,
                         peer=peer[1].ip if peer else None, connected=int(now - self.since) if peer else 0)
 
 

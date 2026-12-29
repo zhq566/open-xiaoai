@@ -1,85 +1,136 @@
 # Open-XiaoAI · Windows 智能语音版
 
-**Open-XiaoAI + Songloft + Voice Gateway + Hermes Agent**
+让改造后的小爱音箱通过 Windows 电脑识别语音、播放家庭曲库、与 AI 对话。默认在本机运行 **Open-XiaoAI Bridge + Voice Gateway + Hermes Agent**，用 **Songloft** 管理音乐。无需 Docker、WSL、Home Assistant 或 MIoT 插件。
 
-在一台 Windows x64 电脑上管理家庭曲库、识别语音、处理点歌和对话。Songloft 管曲库，Open-XiaoAI 连接小爱音箱，Voice Gateway 在本地识别语音，Hermes Agent 负责需要大模型的请求。无需 Docker、WSL、Home Assistant 或 MIoT 插件。
+[首次安装](#首次安装) · [管理中心](#管理中心) · [语音点歌](#语音点歌) · [端口与自检](#端口与自检) · [常见问题](#常见问题) · [Docker 部署](#docker-版本使用说明)
 
-**已经安装？** 先启动 Songloft，确认[曲库网页](http://127.0.0.1:58091/)可用。双击 [center.bat](deploy/windows/center.bat) 打开 [Windows 管理中心](http://127.0.0.1:59420/)，点击「全部启动」。已运行的服务会直接显示状态，不需要重复启动。
+**已经安装？** 双击 [center.bat](deploy/windows/center.bat) 打开 [本机管理中心](http://127.0.0.1:59420/)。如果启用了曲库但未设置联动，先启动 Songloft。服务未运行时点「全部启动」，已就绪则无需重复启动。
 
-## 1. 首次安装：下载什么
+**还没有改造音箱？** 可以先安装、验证服务连接、检索曲库。电脑不会自动充当音箱；真实唤醒、语音控制和音箱播放需要完成[设备改造](docs/flash.md)与[局域网接入](docs/windows-deploy.md#端口与真机接入)。
 
-实测系统：Windows 10 IoT Enterprise LTSC 2021 x64（19044）。下表是本次验证的版本，不是最低版本要求；官网最新版本可能不同。Windows 整合版基于上游提交 `7fcce9e` 修改，尚未单独发布版本号。
+## 先选语音模式
 
-| 组件与官方下载入口                                                                                                                                                                              | 实测版本             | 需要做什么                                             |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------- |
-| [Git for Windows](https://git-scm.com/download/win)                                                                                                                                    | 2.50.0.windows.2 | 安装 x64 版，用于获取源码和安装依赖                              |
-| [Python](https://www.python.org/downloads/windows/)                                                                                                                                    | 3.10.11          | 安装 64 位版，包含 pip、venv，勾选加入 PATH；仅用于引导安装            |
-| [PowerShell 7](https://learn.microsoft.com/zh-cn/powershell/scripting/install/installing-powershell-on-windows)                                                                        | 7.5.2            | 选 Windows x64 MSI，安装后应能运行 `pwsh`，不是系统自带的 5.1      |
-| [Songloft 发布页](https://github.com/songloft-org/songloft/releases/tag/v2.13.17) · [最新完整版](https://github.com/songloft-org/songloft/releases/latest/download/songloft-windows-amd64.exe) | v2.13.17         | 单独下载 `songloft-windows-amd64.exe`；不要选不带网页的 lite 版 |
-| [网易云音乐插件](https://github.com/jornihe/songloft-netease-music)                                                                                                                           | 1.7.0            | 可选，在 Songloft 内安装并登录；只用家庭曲库可跳过                    |
-| [Hermes Agent](https://github.com/NousResearch/hermes-agent)                                                                                                                           | 1.1.2            | 安装脚本复用已有官方程序，缺少时自动安装稳定版，无需另开网关                    |
-| [Open-XiaoAI 桥接](examples/xiaozhi/) · [Voice Gateway](deploy/voice-gateway/)                                                                                                           | 桥接包 1.0.0；网关随源码  | 均已包含在本仓库，由安装脚本构建，无需单独下载                           |
-
-安装基础工具后重新打开 CMD，确认 `git --version`、`python --version`、`pwsh --version` 均能显示版本。从**本仓库**的 Code 菜单克隆或下载 ZIP 并解压，确认有 [deploy/windows](deploy/windows/) 目录。以下路径均相对于仓库根目录。
-
-## 2. 先配置 Songloft
-
-已有 Songloft 的用户可直接复用，不要重复启动第二个实例。新安装可参考 [PowerShell 启动示例](docs/windows-deploy.md#songloft)。
-
-1. 将完整版放在独立的可写目录，按 [Songloft 官方说明](https://github.com/songloft-org/songloft#readme) 设置管理员账号、强密码和音乐目录，运行程序并保持服务开启。打开 <http://127.0.0.1:58091/>，登录后扫描曲库，先在网页试播一首自己的歌曲。
-2. 可选：在网页进入 **设置 → 导航与插件 → ⋯ → 商店**，搜索「网易云音乐」，核对作者后安装。按插件提示登录，按需同步歌单。无需安装智能音箱插件。
-3. 在网页打开 **设置 → 永久访问 Token**，为 Open-XiaoAI 单独创建凭据。完整令牌只显示一次，复制令牌本身，不含 `Bearer` 前缀。
-4. 把 [deploy/xiaozhi/.env.example](deploy/xiaozhi/.env.example) 复制为同目录的 `.env`，已有文件只补缺少的项。按下例填写并保存，不要保存成 `.env.txt`。
-
-```dotenv
-SONGLOFT_URL=http://127.0.0.1:58091
-SONGLOFT_TOKEN=
-SONGLOFT_DAV_PLUGIN=
-```
-
-将令牌填在第二行等号后。第一行是实例根地址，若改过端口或部署在子路径下，请填实际地址，不要追加 `/api/v1`。第三行只用于[自有 WebDAV 曲库](docs/songloft.md)，不用时留空。永久令牌权限较高，不要提交、截图或分享。
-
-## 3. 安装 Windows 语音服务
-
-1. 双击 [install.bat](deploy/windows/install.bat)，首次安装需联网并预留数 GB 空间。脚本为网关和桥接分别准备 Python 3.12 环境（实测 3.12.16），下载 Opus、SenseVoiceSmall、KWS、Silero VAD 和 Rust GNU 工具链，编译发布版桥接。看到 `Installation complete` 后再启动服务。
-2. 打开自动生成的 `deploy/windows/settings.local.json`（[模板](deploy/windows/settings.example.json)）。保持 `songloft` 和 `netease_metadata` 为 `true`；需要第三级检索时，将 `netease_live_search` 改为 `true`。公开模板默认关闭实时搜索。未接音箱时保持 `speaker_lan` 为 `false`。
-3. 需要 AI 对话时，在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 创建密钥，填到 `deploy/windows/.env` 的 `DEEPSEEK_API_KEY=` 后面（[模板](deploy/windows/.env.example)）。模型名由本机 JSON 的 `model` 指定，默认 `deepseek-flash`。未填密钥也能启动、检查曲库和音乐工具，但不能验证模型对话。云端推理可能产生费用。
-
-**点歌顺序：家庭本地 / 自有 WebDAV → 网易云已同步歌单 → 网易云实时搜索。** 前两层确认未命中，才会把点歌关键词交给在线插件。明确点歌不必调用大模型。
-
-> 已验证登录后的 Songloft 网页可以播放网易云音乐。当前 Windows 桥接只检索网易云歌曲信息，不转发平台音频；只有家庭曲目可进入音箱播放队列。网页播放成功不代表音箱播放已验证。
-
-## 4. 日常启动顺序与端口
-
-**先启动 Songloft → 管理中心「全部启动」或双击 [start.bat](deploy/windows/start.bat) → 等待 Hermes、Gateway、Bridge 依次就绪 → 连接已改造的音箱。** 两种启动方式任选一种，管理器会生成配套配置和临时 API 密钥。
-
-| 顺序 | 模块 | 默认 TCP 端口 | 用途 / 检查入口 |
+| 你的目标 | 管理中心选择 | 本机语音进程 | 正常状态 |
 | --- | --- | --- | --- |
-| 1 · 手动 | Songloft | 58091 | [曲库网页](http://127.0.0.1:58091/) 和曲库 API；以实际配置为准 |
-| 独立运行 | Windows 管理中心 | 59420 | [本机管理网页](http://127.0.0.1:59420/) · [打开](deploy/windows/center.bat) / [退出](deploy/windows/center-stop.bat) |
-| 2 · 自动 | Hermes Agent | 8642 | 本机对话 API `/v1`、[健康检查](http://127.0.0.1:8642/health) |
-| 3 · 自动 | Voice Gateway | 18000、18003 | 18000 是语音 WebSocket `/xiaozhi/v1/`；18003 是 [HTTP 健康检查](http://127.0.0.1:18003/health) |
-| 4 · 自动 | Open-XiaoAI Bridge | 4399、4400 | 4399 接收音箱连接；4400 提供[音乐状态](http://127.0.0.1:4400/music/status)、控制及家庭音频，仅启用音乐时监听 |
+| 家庭曲库点歌、本地识别、自选对话模型 | **本地智能（默认）** | Hermes、Voice Gateway、Bridge | 3 / 3 |
+| 使用小智官方智能体 | 小智 AI 官方云 | Bridge | 1 / 1，另看「小智已连接」 |
+| 已有兼容小智协议的服务器 | 自定义小智服务端 | Bridge | 1 / 1，另看「小智已连接」 |
 
-管理中心和三个语音服务默认只监听 `127.0.0.1`。音乐 MCP 不额外占用端口。Songloft 由它自己配置和启动。
+管理中心和 Songloft 单独显示，不计入就绪数。外部模式只减少运行中的本机进程，首次安装仍使用同一套 Windows 安装脚本。
 
-- **网页管理**：查看 CPU、内存、运行时长、曲库与音箱连接，测试检索、编辑配置和查看脱敏日志。关闭网页不结束后台进程。「全部停止」只停止三个语音服务。登录自启和故障恢复默认关闭，详见[管理中心说明](docs/windows-deploy.md#管理中心)。
+- **想换大模型**：保留本地智能模式，在「Hermes Agent · 对话模型」选择 DeepSeek 官方或 OpenAI 兼容的 Chat Completions 服务。语音在本机识别，但使用云模型时，对话和工具结果可能发往模型服务商。
+- **想换语音服务器**：在「小智 · 语音服务模式」切换。官方云和自建服务接收唤醒后的语音，使用小智 WebSocket v1 协议，不能填大模型 API 地址。两种模式都可保留网页曲库检索，但不会自动调用本机 Songloft 点歌。[查看绑定、地址与令牌说明](docs/windows-deploy.md#小智语音服务模式)
 
-- **检查**：[status.bat](deploy/windows/status.bat) 应显示三个 `ready`。若桥接未就绪，先核对 Songloft 网页、地址、凭据和曲库扫描状态。
-- **改配置后**：双击 [restart.bat](deploy/windows/restart.bat)。更新依赖前先停止，再运行安装脚本。
-- **停止**：[stop.bat](deploy/windows/stop.bat) 按 Bridge → Gateway → Hermes 逆序停止，不会关闭 Songloft。需要全部关闭时，最后自行停止 Songloft。
+## 首次安装
 
-## 5. 没有音箱也能验证
+### 1. 下载与准备
 
-服务就绪后，在仓库根目录打开 CMD：
+实测环境：Windows 10 IoT Enterprise LTSC 2021 x64（19044）。以下为验证时的版本，不是最低版本要求。Windows 整合版基于上游提交 `7fcce9e` 修改，尚未单独发布版本号。
+
+| 组件与下载入口 | 实测版本 | 安装方式 |
+| --- | --- | --- |
+| [Git for Windows](https://git-scm.com/download/win) | 2.50.0.windows.2 | 安装 x64 版，用于获取源码和安装依赖 |
+| [Python](https://www.python.org/downloads/windows/) | 3.10.11 | 安装 64 位版，包含 pip、venv，勾选加入 PATH；用于引导安装 |
+| [PowerShell 7](https://learn.microsoft.com/zh-cn/powershell/scripting/install/installing-powershell-on-windows) | 7.5.2 | 选 Windows x64 MSI，命令为 `pwsh`，不是系统自带的 5.1 |
+| [Songloft 发布页](https://github.com/songloft-org/songloft/releases/tag/v2.13.17) · [最新完整版](https://github.com/songloft-org/songloft/releases/latest/download/songloft-windows-amd64.exe) | v2.13.17 | 使用曲库时单独安装 Windows x64 完整版；已有实例可复用 |
+| [网易云音乐插件](https://github.com/jornihe/songloft-netease-music) | 1.7.0 | 可选，在 Songloft 内安装并登录 |
+| [Hermes Agent](https://github.com/NousResearch/hermes-agent) | 1.1.2 | 安装脚本复用已有官方程序，缺少时自动安装稳定版 |
+| [Open-XiaoAI Bridge](examples/xiaozhi/) · [Voice Gateway](deploy/voice-gateway/) | 桥接包 1.0.0；网关随源码 | 仓库内置，安装脚本自动构建并准备独立环境 |
+
+装好前三项后，重新打开 CMD，确认 `git --version`、`python --version`、`pwsh --version` 均可运行。从**本仓库**的 Code 菜单克隆或下载 ZIP 并解压。下文路径均相对于仓库根目录。
+
+### 2. 安装 Windows 服务
+
+1. 双击 [deploy/windows/install.bat](deploy/windows/install.bat)。首次安装需联网，建议预留数 GB 空间。
+2. 等待显示 `Installation complete`。脚本为管理中心、网关和桥接创建独立 Python 3.12 环境（实测 3.12.16），准备 Opus、SenseVoiceSmall、KWS、Silero VAD 和 Rust GNU 工具链，编译发布版桥接。[安装位置与依赖](docs/windows-deploy.md#安装位置与实测依赖)
+3. 双击 [deploy/windows/center.bat](deploy/windows/center.bat)，进入「配置管理」。**安装完成不等于服务已启动**，先保存下面的设置。
+
+### 3. 接入曲库或跳过音乐
+
+**只试语音对话**：关闭「启用 Songloft」并保存，直接进入下一步。此时不启动音乐接口，也不会自动改为扫描电脑目录。
+
+**使用家庭曲库**：
+
+1. 按 [Songloft 官方说明](https://github.com/songloft-org/songloft#readme) 或 [Windows 启动示例](docs/windows-deploy.md#songloft) 设置管理员账号、强密码和音乐目录。打开 [Songloft 网页](http://127.0.0.1:58091/)，扫描曲库，先试播一首自有歌曲。已有实例不要重复启动。
+2. 在 Songloft 的「设置 → 永久访问 Token」为本项目创建专用令牌。回到管理中心，在「Songloft · 曲库与检索」填写实例根地址和令牌。地址不要追加 `/api/v1`，令牌不要附加 `Bearer` 前缀。
+3. 点击「保存配置」→「验证已保存的令牌」，在按钮下方查看结果。自有 WebDAV 还需按 [Songloft 指南](docs/songloft.md) 设置来源标识，参考[曲库配置模板](deploy/xiaozhi/.env.example)。
+4. 可选：在 Songloft「设置 → 导航与插件 → ⋯ → 商店」安装网易云音乐插件，登录并同步歌单。管理中心可开启「网易云同步歌单」和「未命中时联网检索」，实时检索默认关闭。
+
+### 4. 配置对话并启动
+
+- **本地智能**：需要对话时，在「Hermes Agent · 对话模型」填写 [DeepSeek 密钥](https://platform.deepseek.com/api_keys)，或选择 [OpenAI 兼容服务](docs/windows-deploy.md#hermes-对话模型) 并填写基础地址、模型 ID 和对应密钥。本机免密服务可留空。默认 DeepSeek 模式没有密钥也可先验证曲库和音乐工具。云端推理可能产生费用。
+- **小智官方云**：使用预设地址和独立设备 ID，首次连接如有验证码，请按语音提示到 [小智后台](https://xiaozhi.me/) 绑定设备。
+- **自定义小智**：填写小智 WebSocket 地址，可选 OTA 地址、访问令牌及设备 ID。公网使用 WSS / HTTPS。只连接可信服务器。
+
+保存后回到「运行概览」点「全部启动」。如果服务已运行且提示配置待生效，请在空闲时点「全部重启」。首次启动 Hermes 可能需要几分钟。
+
+## 管理中心
+
+[管理中心](http://127.0.0.1:59420/) 只允许本机访问。概览显示进程、CPU、内存、运行时间、曲库与音箱连接；点服务行的「配置」可直接跳到对应设置。
+
+| 要做什么 | 如何操作 |
+| --- | --- |
+| 设置唤醒词 | 「Open-XiaoAI Bridge → 配置」逐条增删，保留 1–16 个。可恢复默认词、调整退出词、静音超时和唤醒阈值。保存后全部重启 |
+| 验证连接 | 在对应配置卡片点击验证，结果显示在按钮下方。模型检查只查模型列表；小智检查只验证连接，不发送语音 |
+| 调整识别与播报 | 本地模式在 Voice Gateway 设置识别线程和小爱原生语音或 Edge 在线合成。使用 Edge 会把播报文本发往云端 |
+| 查看问题 | 「运行日志」查看脱敏事件。完整日志可能含对话和设备信息，不要直接公开 |
+| 停止服务 | 「全部停止」只停本项目语音进程，不退出管理中心或 Songloft。关闭浏览器也不会停服务 |
+
+### 登录自启与故障恢复
+
+1. **可选曲库联动**：在「配置管理 → Songloft · 本机启动」点击「选择启动脚本…」，选择与 `songloft-windows-amd64.exe` 同目录、可信且无需交互的 `start.bat`。开启「联动启动 Songloft」并保存。远程曲库不使用此功能。[联动要求与排障](docs/windows-deploy.md#联动启动-songloft)
+2. **启用登录自启**：在「运行概览」开启「登录 Windows 后启动」。只需一个当前用户快捷方式，不要再添加重复任务。它在用户登录后运行，不是无人登录时的系统服务。
+3. **按需开启恢复**：语音服务和 Songloft 分别设置，管理中心运行时各最多连续尝试 3 次，稳定 5 分钟后重置。手动停语音会暂停语音恢复；维护曲库前请先关闭「Songloft 退出后恢复」并保存。
+
+登录顺序：**管理中心先上线 → 按需复用或启动 Songloft → 本地模式启动 Hermes、Voice Gateway → 启动 Bridge**。外部模式跳过 Hermes 和 Voice Gateway。联动等待约 90 秒，曲库异常时仍可在管理中心排查。
+
+不使用网页时可双击 [启动](deploy/windows/start.bat) / [状态](deploy/windows/status.bat) / [重启](deploy/windows/restart.bat) / [停止](deploy/windows/stop.bat)。[退出管理中心](deploy/windows/center-stop.bat) 不会停止其他服务。升级依赖前先退出中心，再停止语音服务。
+
+## 语音点歌
+
+**推荐本地智能模式。** 唤醒音箱后说「播放〈歌手〉的〈歌名〉」「暂停」「继续播放」「下一首」。明确的音乐指令由网关直接交给桥接，不必等待大模型回答。
+
+| 检索顺序 | 来源 | 音箱播放范围 |
+| --- | --- | --- |
+| 1 | 家庭本地曲库、自有 WebDAV | 支持匹配可播放的自有音频并加入队列 |
+| 2 | 已同步网易云歌单 | 仅匹配歌曲信息 |
+| 3 | 网易云实时检索（可选） | 仅匹配歌曲信息，检索词可能联网 |
+
+只有前两层明确未命中才尝试联网。**Songloft 网页能播放，不等于桥接能播放。** 当前桥接不转发网易云平台音频。官方云和自建小智能返回语音，也不代表它们已获得家庭曲库控制能力。
+
+## 端口与自检
+
+| 模块 | 默认 TCP 端口 | 用途与检查入口 |
+| --- | --- | --- |
+| Windows 管理中心 | 59420 | [管理网页](http://127.0.0.1:59420/)，独立于语音服务 |
+| Songloft | 58091 | [曲库网页](http://127.0.0.1:58091/) 和 API，以实例实际配置为准 |
+| Hermes Agent | 8642 | 本地模式的对话 API `/v1`、[健康检查](http://127.0.0.1:8642/health) |
+| Voice Gateway | 18000、18003 | 本地模式的语音 WebSocket `/xiaozhi/v1/` 和 [HTTP 健康检查](http://127.0.0.1:18003/health) |
+| Open-XiaoAI Bridge | 4399、4400 | 4399 接收音箱连接；4400 提供[音乐状态](http://127.0.0.1:4400/music/status)、控制与家庭音频，仅启用音乐时监听 |
+
+**不用音箱也能验证**：在「音乐测试」搜索一首家庭曲目的歌名，核对来源和匹配结果。搜索不改变播放队列；「电脑本地试听」只播放浏览器中选取的文件，不是音箱播放测试。
+
+服务就绪且没有待重启配置时，在仓库根目录打开 CMD 执行只读自检：
 
 ```bat
 deploy\windows\.runtime\gateway\Scripts\python.exe -X utf8 deploy\windows\smoke.py
 ```
 
-启用音乐时应看到两条 `PASS`：第一条检查服务及桥接到网关的连接，第二条检查 5 个音乐工具、曲库索引和实时检索开关。自检不播放歌曲、不调用大模型，也不会把电脑麦克风当成音箱。
+本地模式检查服务及网关客户端；开启音乐时还检查 5 个 MCP 工具、曲库索引和实时检索开关。外部模式检查桥接和小智连接。自检不调用大模型、不播放音频，不能代替真实设备绑定与音箱验证。
 
-真机接入前请阅读[设备改造说明](docs/flash.md)和 [Windows 部署指南](docs/windows-deploy.md)。先用防火墙将 4399、4400 限制到可信音箱，再按指南设置 `speaker_lan` 和 `speaker_base_url`。不要把桥接控制端口开放到公网。
+**接入真机前**：管理中心和本项目语音服务默认只监听 `127.0.0.1`。先用防火墙把 4399、4400 限制到可信音箱，再按[真机接入指南](docs/windows-deploy.md#端口与真机接入)设置 `speaker_lan` 和 `speaker_base_url`。不要把管理或桥接控制端口映射到公网。
+
+## 常见问题
+
+| 现象 | 先检查 |
+| --- | --- |
+| 网页打不开 | 双击 [center.bat](deploy/windows/center.bat)，用本机 `127.0.0.1:59420` 访问；升级后按 Ctrl + F5 刷新 |
+| Bridge 未就绪 | 检查 Songloft 网页、已保存令牌和扫描进度。暂时不使用音乐可关闭「启用 Songloft」后全部重启 |
+| 显示 1 / 1，但无法对话 | 确认语音模式，再看小智连接和绑定状态。1 / 1 只代表本机桥接就绪 |
+| 本地模式能点歌但不能对话 | 检查模型名称、基础地址、密钥与服务商额度。模型列表可访问不保证模型可对话或调用工具 |
+| 修改配置后效果没变 | 确认已经保存，按提示「全部重启」。不要直接改 `.runtime` 下自动生成的文件 |
+
+更多：[本机配置位置](docs/windows-deploy.md#本机配置) · [排障与回滚](docs/windows-deploy.md#排障与回滚) · [Songloft 接入](docs/songloft.md)。请勿提交 `.env`、`settings.local.json`、含凭据的启动脚本、日志或运行目录。
 
 ---
 

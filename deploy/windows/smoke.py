@@ -11,10 +11,18 @@ import manage
 
 async def check():
     cfg = manage.settings()
-    for name in manage.PORTS:
+    if (manage.RUN / 'pending-restart').exists():
+        raise SystemExit('Apply saved settings before checking services')
+    for name in manage.services(cfg):
         proc = manage.process(name)
         if not proc or not manage.owns_ports(proc, name, cfg) or not manage.ready(name, cfg):
             raise SystemExit(f'{name} not ready')
+    if 'gateway' not in manage.services(cfg):
+        link = manage.voice_link(manage.process('bridge'))
+        if link.get('mode') != cfg['voice_mode'] or not link.get('connected'):
+            raise SystemExit('Bridge running but no verified Xiaozhi WebSocket connection')
+        print('PASS bridge health and Xiaozhi connection; local Gateway and Hermes not required')
+        return
     with manage.HTTP.open('http://127.0.0.1:18003/health', timeout=3) as response:
         if not json.load(response).get('devices'):
             raise SystemExit('No WebSocket client connected to Voice Gateway')

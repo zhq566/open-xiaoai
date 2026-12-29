@@ -82,6 +82,10 @@ class ConfigManager:
         """
         更新 config.py 文件中的特定配置项
         """
+        if self.get_config('NETWORK.MANAGED_WINDOWS'):
+            # Activation codes are spoken by the server; never persist them in source.
+            self.update_config('NETWORK.' + path, value)
+            return
         write_file(
             "config.py",
             re.sub(
@@ -174,7 +178,7 @@ class ConfigManager:
                 "type": "lc-esp32-s3",
                 "name": "立创ESP32-S3开发板",
                 "features": ["wifi", "ble", "psram", "octal_flash"],
-                "ip": self.get_local_ip(),
+                "ip": "127.0.0.1" if self.get_config('NETWORK.MANAGED_WINDOWS') else self.get_local_ip(),
                 "mac": MAC_ADDR,
             },
             "application": {
@@ -203,6 +207,7 @@ class ConfigManager:
                 headers=headers,
                 json=payload,
                 timeout=10,
+                allow_redirects=not self.get_config('NETWORK.MANAGED_WINDOWS'),
             )
 
             # 检查HTTP状态码

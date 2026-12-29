@@ -2,8 +2,15 @@
 const $ = (id) => document.getElementById(id);
 const all = (selector) => [...document.querySelectorAll(selector)];
 const fields = $('options').elements;
-const names = { hermes: 'Hermes Agent', gateway: 'Voice Gateway', bridge: 'Open-XiaoAI' };
-const states = { ready: '就绪', stopped: '已停止', unhealthy: '未就绪' };
+const names = {
+  hermes: 'Hermes Agent',
+  gateway: 'Voice Gateway',
+  bridge: 'Open-XiaoAI Bridge',
+  songloft: 'Songloft',
+};
+let scriptChoice = '';
+const states = { ready: '就绪', stopped: '已停止', unhealthy: '未就绪', unused: '无需启动' };
+const modes = { local: '本地智能', official: '小智 AI 官方云', custom: '自定义小智服务端' };
 const actions = {
   start: '全部启动',
   restart: '全部重启',
@@ -11,10 +18,13 @@ const actions = {
   'bridge-stop': '停止桥接',
   'bridge-restart': '重启桥接',
   'bridge-start': '启动桥接',
-  recover: '故障恢复',
+  'songloft-start': '启动 Songloft',
+  'songloft-recover': '恢复 Songloft',
+  recover: '语音服务恢复',
   login: '登录自启',
 };
-const translate = (s) => s.replace(/(bridge-)?(restart|start|stop)|recover|login/g, (v) => actions[v] || v);
+const translate = (s) =>
+  s.replace(/\b(?:bridge-|songloft-)?(?:restart|start|stop|recover|login)\b/g, (v) => actions[v] || v);
 let config,
   nonce,
   tab = 'overview',
@@ -28,7 +38,7 @@ function notify(text, bad = false) {
   $('toast').hidden = false;
   timer = setTimeout(() => ($('toast').hidden = true), 4500);
 }
-async function api(path, body) {
+async function api(path, body, timeout = 20000) {
   const options =
     body === undefined
       ? {}
@@ -37,7 +47,7 @@ async function api(path, body) {
           headers: { 'Content-Type': 'application/json', 'X-Panel': nonce },
           body: JSON.stringify(body),
         };
-  const response = await fetch('/api/' + path, { ...options, signal: AbortSignal.timeout(20000) });
+  const response = await fetch('/api/' + path, { ...options, signal: AbortSignal.timeout(timeout) });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || '请求失败');
   return data;
@@ -60,11 +70,37 @@ function tableRow(title, state, ports, values) {
   for (const text of [ports, ...values]) row.insertCell().textContent = text;
   return row.insertCell();
 }
+function settingsButton(name) {
+  const button = element('button', '配置', 'link');
+  button.setAttribute('aria-label', names[name] + ' 配置');
+  button.onclick = () => {
+    show('settings');
+    const panel = $('settings-' + name).hidden ? $('voice-settings') : $('settings-' + name);
+    panel.focus({ preventScroll: true });
+    panel.scrollIntoView({ block: 'start' });
+  };
+  return button;
+}
 function render(data) {
   const { rows, music: m, peer, busy, url } = data;
-  const count = rows.filter((r) => r.state === 'ready').length;
-  $('ready').textContent = `${count} / 3`;
-  $('clients').textContent = `网关客户端 · ${data.clients} 个`;
+  const required = rows.filter((r) => r.required !== false);
+  const count = required.filter((r) => r.state === 'ready').length;
+  const local = data.voice_mode === 'local';
+  const planned = modes[data.voice_mode];
+  $('mode-status').textContent = data.pending ? `待应用：${planned} · 请全部重启` : `语音模式 · ${planned}`;
+  $('ready').textContent = `${count} / ${required.length}`;
+  $('clients').textContent = data.pending
+    ? '等待应用已保存的配置'
+    : local
+      ? `网关客户端 · ${data.clients} 个`
+      : data.voice_connected && data.running_mode === data.voice_mode
+        ? '小智已连接'
+        : '小智未连接';
+  $('mode-note').textContent =
+    (local
+      ? 'Hermes 与网关配套启停，桥接可单独操作。'
+      : '仅运行本机桥接。就绪数不代表远端已绑定或支持 Songloft 点歌。') +
+    '全部停止不会关闭管理中心或 Songloft。';
   $('speaker').textContent = peer ? '有连接' : '未连接';
   $('peer').textContent = peer ? `${peer} · 已观察 ${duration(data.connected)}` : '4399 · 无音箱 TCP 连接';
   $('tracks').textContent = m.library_tracks ?? '—';
@@ -78,17 +114,32 @@ function render(data) {
   $('message').textContent = translate(data.message);
   $('message').classList.toggle('bad', data.failed);
   $('recovery').textContent = !config?.auto_recover
-    ? '已关闭 · 异常退出后需手动启动'
+    ? '语音服务 · 恢复已关闭'
     : data.paused
-      ? '手动停止，自动恢复暂停'
-      : `已启用 · 已尝试 ${data.attempts} / 3 次`;
+      ? '语音服务 · 手动停止，恢复暂停'
+      : `语音服务 · 已尝试 ${data.attempts} / 3 次`;
+  $('login-order').textContent =
+    `当前用户登录 → 管理中心 → ${data.song_linked ? '复用或启动 Songloft → ' : ''}${local ? 'Hermes、网关与桥接' : '桥接 · ' + planned}。`;
+  $('song-recovery').textContent = data.song_recover
+    ? `Songloft · 已尝试 ${data.song_attempts} / 3 次${data.song_attempts >= 3 && !data.song && !busy ? '，请手动检查' : ''}`
+    : 'Songloft · 恢复已关闭';
+  const song = data.song_process;
   $('rows').replaceChildren();
   const remote = tableRow(
     'Songloft',
     data.song ? 'ready' : url ? '未连接' : '未配置',
     url ? new URL(url).port || (url.startsWith('https:') ? '443' : '80') : '—',
-    ['—', '—', '独立管理'],
+    song
+      ? [`${song.cpu}%`, `${song.mb} MB`, duration(song.seconds)]
+      : ['—', '—', data.song_linked ? '—' : '独立管理'],
   );
+  if (data.song_linked && !data.song && !song) {
+    const btn = element('button', '启动');
+    btn.dataset.action = 'songloft-start';
+    btn.disabled = busy || sending;
+    remote.append(btn);
+  }
+  remote.append(settingsButton('songloft'));
   $('songlink').hidden = !url;
   if (url) {
     $('songlink').href = url + '/';
@@ -98,7 +149,7 @@ function render(data) {
     remote.append(a);
   }
   for (const r of rows) {
-    const off = r.state === 'stopped';
+    const off = ['stopped', 'unused'].includes(r.state);
     const cell = tableRow(
       names[r.name],
       r.state,
@@ -114,21 +165,25 @@ function render(data) {
           ]) {
         const btn = element('button', label);
         btn.dataset.action = act;
-        btn.disabled = busy || sending || (off && count !== 2);
+        btn.disabled =
+          busy ||
+          sending ||
+          (act !== 'bridge-stop' && data.pending) ||
+          (off && count !== required.length - 1);
         cell.append(btn);
       }
-    } else cell.append(element('small', '随整组启停'));
+    } else cell.append(element('small', r.required === false ? '本模式不使用' : '随整组启停'));
     const log = element('button', '日志', 'link');
     log.onclick = () => {
       $('logname').value = r.name;
       show('logs');
     };
-    cell.append(log);
+    cell.append(settingsButton(r.name), log);
   }
-  const any = rows.some((r) => r.state !== 'stopped');
+  const any = rows.some((r) => !['stopped', 'unused'].includes(r.state));
   for (const b of all('.buttons [data-action]'))
     b.disabled = busy || sending || (b.dataset.action === 'start' ? any : !any);
-  $('save').disabled = busy || !nonce;
+  $('save').disabled = busy || !nonce || $('pick-script').disabled;
   $('sync').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
   $('dot').className = 'ok';
 }
@@ -163,6 +218,143 @@ function show(page) {
   if (page === 'logs') logs().catch((e) => notify(e.message, true));
   window.scrollTo(0, 0);
 }
+function wakeWords() {
+  return all('#wake-words input').map((x) => x.value.trim().toLowerCase().replace(/\s+/g, ' '));
+}
+function renderWords(words) {
+  const list = $('wake-words');
+  list.replaceChildren();
+  $('word-count').textContent = `${words.length} / 16`;
+  $('add-word').disabled = words.length >= 16;
+  words.forEach((word, index) => {
+    const row = element('div', '', 'word-row');
+    const input = document.createElement('input');
+    input.value = word;
+    input.required = true;
+    input.minLength = 2;
+    input.maxLength = 24;
+    input.pattern = '[a-zA-Z一-鿿 ]{2,24}';
+    input.placeholder = '输入唤醒词';
+    input.setAttribute('aria-label', `唤醒词 ${index + 1}`);
+    input.oninput = () => all('#wake-words input').forEach((item) => item.setCustomValidity(''));
+    const remove = element('button', '删除', 'link');
+    remove.type = 'button';
+    remove.disabled = words.length <= 1;
+    remove.setAttribute('aria-label', `删除唤醒词 ${index + 1}`);
+    remove.onclick = () => renderWords(wakeWords().filter((_, i) => i !== index));
+    row.append(input, remove);
+    list.append(row);
+  });
+}
+$('add-word').onclick = () => {
+  renderWords([...wakeWords(), '']);
+  all('#wake-words input').at(-1).focus();
+};
+$('restore-words').onclick = () => renderWords(config.word_defaults.keywords);
+function voiceFields() {
+  const mode = fields.voice_mode.value;
+  const custom = mode === 'custom';
+  $('voice-custom').hidden = !custom;
+  for (const input of all('#voice-custom input')) input.disabled = !custom;
+  fields.voice_ws.required = custom;
+  fields.voice_token.disabled = !custom || fields.clear_voice_token.checked;
+  fields.voice_token.placeholder =
+    config.has_voice_token && fields.voice_ws.value.trim() === config.voice_ws
+      ? '已配置 · 留空保留'
+      : '无需认证时留空';
+  $('preset-urls').textContent = custom
+    ? ''
+    : mode === 'local'
+      ? config.local_ws
+      : `${config.official_ws} · OTA ${config.official_ota} · 自动生成独立设备 ID`;
+  $('mode-help').textContent =
+    mode === 'local'
+      ? '本地识别和家庭曲库点歌，普通对话交给 Hermes。'
+      : (mode === 'official'
+          ? '首次使用按语音提示在 xiaozhi.me 绑定设备。'
+          : '请使用兼容小智 WebSocket v1 的服务，不是大模型 API。') +
+        '仅启动本机桥接，语音会发给所选服务，并播放服务端返回的音频。保留曲库检索，不提供本地语音点歌分流。';
+  for (const id of ['settings-hermes', 'settings-gateway']) {
+    $(id).hidden = mode !== 'local';
+    for (const input of $(id).querySelectorAll('input,select')) input.disabled = mode !== 'local';
+  }
+  if (mode === 'local') modelFields();
+  $('voice-settings').querySelector('.check-result').textContent = '';
+}
+fields.voice_mode.onchange = () => {
+  fields.voice_token.value = '';
+  fields.clear_voice_token.checked = false;
+  voiceFields();
+};
+fields.voice_ws.oninput = fields.clear_voice_token.onchange = () => {
+  fields.voice_token.value = '';
+  voiceFields();
+};
+function modelFields() {
+  const custom = fields.model_provider.value === 'openai_compatible';
+  $('custom-model').hidden = !custom;
+  fields.model_base_url.required = custom;
+  fields.model_base_url.disabled = !custom;
+  const same =
+    fields.model_provider.value === config.model_provider &&
+    (!custom || fields.model_base_url.value.trim().replace(/\/+$/, '') === config.model_base_url);
+  fields.key.placeholder = same && config.has_key ? '已配置 · 留空保留' : '输入当前服务的密钥';
+  $('key-hint').textContent = custom
+    ? '首次配置或更换地址须重填密钥。本机免密服务可留空，不会沿用其他地址的密钥。'
+    : '使用独立的 DeepSeek 密钥，留空保留已保存的值。';
+}
+for (const name of ['model_provider', 'model_base_url', 'model', 'key', 'url', 'token']) {
+  fields[name].addEventListener('input', () => {
+    fields[name].closest('article').querySelector('.check-result').textContent = '';
+  });
+}
+fields.model_provider.onchange = () => {
+  fields.key.value = '';
+  fields.model.value =
+    fields.model_provider.value === config.model_provider
+      ? config.model
+      : fields.model_provider.value === 'deepseek'
+        ? 'deepseek-flash'
+        : '';
+  modelFields();
+};
+fields.model_base_url.oninput = () => {
+  fields.key.value = '';
+  modelFields();
+};
+$('pick-script').onclick = async () => {
+  const button = $('pick-script'),
+    result = $('pick-result');
+  button.disabled = true;
+  $('save').disabled = true;
+  result.classList.remove('bad');
+  result.textContent = '请在本机 Windows 文件选择框中选择脚本…';
+  try {
+    const choice = await api('songloft/pick-script', {}, 600000);
+    if (choice.cancelled) {
+      result.textContent = '已取消，未更改选择。';
+      return;
+    }
+    scriptChoice = choice.script_choice;
+    $('script-path').textContent = '已选择：' + choice.path;
+    result.textContent = '已通过文件检查，请确认路径可信并在 10 分钟内保存配置。';
+    syncSongOptions();
+  } catch (e) {
+    result.textContent = e.message;
+    result.classList.add('bad');
+  } finally {
+    button.disabled = false;
+    poll();
+  }
+};
+function syncSongOptions() {
+  const linked = fields.songloft_autostart;
+  linked.disabled = !fields.songloft.checked || (!config?.songloft_script && !scriptChoice);
+  if (!fields.songloft.checked) linked.checked = false;
+  fields.songloft_recover.disabled = !linked.checked;
+  if (!linked.checked) fields.songloft_recover.checked = false;
+}
+fields.songloft.onchange = fields.songloft_autostart.onchange = syncSongOptions;
 function loadFields(values) {
   config = values;
   for (const input of [...fields].filter((x) => x.name)) {
@@ -171,8 +363,17 @@ function loadFields(values) {
       input.value = '';
       input.placeholder = config['has_' + k] ? '已配置 · 留空保留' : '未配置';
     } else if (input.type === 'checkbox') input.checked = config[k];
-    else input.value = k === 'keywords' ? config[k].join('\n') : config[k];
+    else input.value = k === 'exit_words' ? config[k].join('\n') : (config[k] ?? '');
   }
+  renderWords(config.keywords.length ? config.keywords : config.word_defaults.keywords);
+  $('default-exit_words').textContent = '默认：' + config.word_defaults.exit_words.join('、');
+  fields.clear_voice_token.checked = false;
+  voiceFields();
+  scriptChoice = '';
+  $('pick-result').textContent = '';
+  all('.check-result').forEach((el) => (el.textContent = ''));
+  $('script-path').textContent = '本机脚本：' + (config.songloft_script || '尚未预置');
+  syncSongOptions();
   $('tiers').textContent =
     '家庭曲库' +
     (values.netease_metadata || values.netease_live_search ? ' → 已同步歌单' : '') +
@@ -191,25 +392,52 @@ async function init() {
 }
 $('options').onsubmit = async (event) => {
   event.preventDefault();
-  const body = {};
+  const words = wakeWords();
+  const invalid = words.findIndex((word, i) => word.length < 2 || words.indexOf(word) !== i);
+  if (invalid >= 0) {
+    const input = all('#wake-words input')[invalid];
+    input.setCustomValidity('请输入至少两个字符的唤醒词，且不要重复。');
+    input.reportValidity();
+    return;
+  }
+  const body = { keywords: words };
+  if (scriptChoice) body.script_choice = scriptChoice;
   for (const input of [...fields].filter((x) => x.name)) {
     body[input.name] =
       input.type === 'checkbox'
         ? input.checked
         : input.type === 'number'
-          ? input.valueAsNumber
-          : input.name === 'keywords'
+          ? input.value === ''
+            ? null
+            : input.valueAsNumber
+          : input.name === 'exit_words'
             ? input.value
                 .split('\n')
                 .map((s) => s.trim())
                 .filter(Boolean)
             : input.value.trim();
   }
+  if (body.voice_mode !== 'custom') {
+    for (const k of ['voice_ws', 'voice_ota', 'voice_device', 'voice_token', 'clear_voice_token'])
+      delete body[k];
+  }
+  if (body.voice_mode !== 'local') {
+    for (const k of ['model_provider', 'model_base_url', 'model', 'output', 'asr_threads'])
+      body[k] = config[k];
+    delete body.key;
+    if (
+      (body.voice_mode !== config.voice_mode ||
+        (body.voice_mode === 'custom' && body.voice_ws !== config.voice_ws)) &&
+      !confirm('应用后，音箱语音和设备标识会发送至所选小智服务，且不再运行本机网关和 Hermes。确认保存？')
+    )
+      return;
+  }
+  if (body.model_provider === 'deepseek') body.model_base_url = '';
   if (body.url !== config.url && !body.token) return notify('更换曲库地址时必须重填令牌。', true);
   $('save').disabled = true;
   try {
     loadFields(await api('config', body));
-    notify('配置已保存');
+    notify(config.pending ? '已保存，请在运行概览中全部重启以应用配置。' : '配置已保存');
     await poll();
   } catch (e) {
     notify(e.message, true);
@@ -229,7 +457,7 @@ $('startup').onchange = async (e) => {
   if (
     !confirm(
       enabled
-        ? '确认在当前用户登录时启动管理中心与语音服务？不会启动 Songloft。'
+        ? `确认在当前用户登录时启动管理中心与语音服务？${config?.songloft_autostart ? '会先复用或启动 Songloft。' : '当前未联动 Songloft。'}`
         : '确认移除本项目的登录启动快捷方式？',
     )
   ) {
@@ -254,7 +482,7 @@ document.addEventListener('click', async (e) => {
   if (page) show(page);
   if (action && !sending) {
     if (
-      !['start', 'bridge-start'].includes(action) &&
+      !['start', 'bridge-start', 'songloft-start'].includes(action) &&
       !confirm(`确认${actions[action]}？当前语音会话或音箱播放可能中断。`)
     )
       return;
@@ -270,11 +498,26 @@ document.addEventListener('click', async (e) => {
     }
   }
   if (check) {
+    const result = b.nextElementSibling;
+    result.classList.remove('bad');
+    if (
+      check === 'voice' &&
+      (fields.voice_mode.value !== config.voice_mode ||
+        (config.voice_mode === 'custom' &&
+          (['voice_ws', 'voice_ota', 'voice_device'].some((k) => fields[k].value.trim() !== config[k]) ||
+            fields.voice_token.value ||
+            fields.clear_voice_token.checked)))
+    ) {
+      result.textContent = '请先保存语音服务设置后再测试。';
+      return;
+    }
+    result.textContent = '正在验证已保存的配置…';
     b.disabled = true;
     try {
-      notify((await api('check/' + check, {})).message);
+      result.textContent = (await api('check/' + check, {})).message;
     } catch (err) {
-      notify(err.message, true);
+      result.textContent = err.message;
+      result.classList.add('bad');
     } finally {
       b.disabled = false;
     }

@@ -56,7 +56,9 @@ async def serve(login):
             server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, access_log=False,
                                     proxy_headers=False, ws='none', log_level='warning', lifespan='off'))
             async def watch():
-                if login:
+                while not server.started and not server.should_exit:
+                    await asyncio.sleep(.1)
+                if login and not server.should_exit and not STOP.exists():
                     supervisor.login()
                 while not server.should_exit:
                     if STOP.exists() and not supervisor.busy:
@@ -64,7 +66,7 @@ async def serve(login):
                         break
                     await asyncio.sleep(1)
                     if not STOP.exists():
-                        supervisor.tick()
+                        await asyncio.to_thread(supervisor.tick)
             task = asyncio.create_task(watch())
             try:
                 await server.serve(sockets=[sock])

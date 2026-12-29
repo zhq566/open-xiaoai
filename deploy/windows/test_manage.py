@@ -46,6 +46,42 @@ class ManagerTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn('secret', path.read_text('utf-8'))
 
+    def test_openai_compatible_profile_and_isolated_key(self):
+        url = 'https://proxy.example.org/v1'
+        self.cfg.update(model_provider='openai_compatible', model_base_url=url, model='org/example:latest')
+        (m.HERE / '.env').write_text(f'XIAOAI_OPENAI_BASE_URL={url}\nXIAOAI_OPENAI_API_KEY=test-compatible\n')
+        with patch.dict(m.os.environ, OPENAI_API_KEY='unrelated-key', OPENAI_BASE_URL='https://other.example.org'):
+            m.configure(self.cfg)
+            profile = (m.PROFILE / 'config.yaml').read_text('utf8')
+            self.assertNotIn('test-compatible', profile)
+            self.assertEqual(yaml.safe_load(profile)['model'], dict(provider='custom', base_url=url,
+                             api_mode='chat_completions', default=self.cfg['model']))
+            for name in m.PORTS:
+                argv, env = m.command(name, self.cfg, 'voice-only')
+                self.assertNotIn('test-compatible', str(argv))
+                self.assertNotIn('DEEPSEEK_API_KEY', env)
+                self.assertEqual(env.get('OPENAI_API_KEY'), 'test-compatible' if name == 'hermes' else None)
+                self.assertEqual(env.get('OPENAI_BASE_URL'), url if name == 'hermes' else None)
+
+    def test_external_start_skips_local_stack_and_uses_server_audio(self):
+        for mode in ('official', 'custom'):
+            cfg = self.cfg | dict(voice_mode=mode, voice_ws='ws://127.0.0.1:9000/xiaozhi/v1/')
+            self.assertEqual(m.services(cfg), ('bridge',))
+            self.assertEqual(m.command('bridge', cfg, 'unused')[1]['XIAOZHI_TTS_OUTPUT_MODE'], 'sherpa')
+            with patch.object(m, 'process', return_value=None), patch.object(m.socket, 'socket'), \
+                    patch.object(m.subprocess, 'Popen') as launch, patch.object(m.psutil, 'Process') as proc, \
+                    patch.object(m, 'owns_ports', return_value=True), patch.object(m, 'ready', return_value=True):
+                launch.return_value.pid = 404
+                launch.return_value.poll.return_value = None
+                proc.return_value.create_time.return_value = 1
+                proc.return_value.exe.return_value = 'python.exe'
+                proc.return_value.cmdline.return_value = ['bridge']
+                m.start(cfg)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0][-1], 'bridge')
+                self.assertFalse(m.PROFILE.exists())
+                self.assertFalse((m.RUN / 'gateway.yaml').exists())
+
     def test_music_off(self):
         self.cfg['songloft'] = False
         m.configure(self.cfg)

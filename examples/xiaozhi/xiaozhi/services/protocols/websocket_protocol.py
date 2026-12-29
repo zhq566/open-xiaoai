@@ -10,6 +10,12 @@ from xiaozhi.services.protocols.typing import DeviceState
 from xiaozhi.utils.config import ConfigManager
 
 
+class DirectConnection(websockets.connect):
+    """A managed endpoint must not redirect device headers and tokens elsewhere."""
+    def process_redirect(self, exc):
+        return exc
+
+
 class WebsocketProtocol(Protocol):
     def __init__(self):
         super().__init__()
@@ -35,12 +41,18 @@ class WebsocketProtocol(Protocol):
         self._reconnect_initial_delay = 1
         self._reconnect_max_delay = 30
 
+    def _report(self, connected):
+        callback = getattr(self, '_link_status', None)
+        if callable(callback):
+            callback(connected)
+
     async def _close_websocket(self):
         websocket = self.websocket
         self.websocket = None
         self.connected = False
 
         if websocket:
+            self._report(False)
             try:
                 await websocket.close()
             except Exception:
@@ -67,9 +79,16 @@ class WebsocketProtocol(Protocol):
                 }
 
                 # 建立WebSocket连接
-                websocket = await websockets.connect(
-                    uri=self.WEBSOCKET_URL, additional_headers=headers
-                )
+                network = getattr(self.config, 'get_network_config', lambda: {})()
+                if network.get('MANAGED_WINDOWS') is True:
+                    self._link_status = network.get('LINK_STATUS')
+                    if not self.WEBSOCKET_ACCESS_TOKEN:
+                        headers.pop('Authorization')
+                    websocket = await DirectConnection(self.WEBSOCKET_URL, additional_headers=headers, proxy=None)
+                else:
+                    websocket = await websockets.connect(
+                        uri=self.WEBSOCKET_URL, additional_headers=headers
+                    )
                 self.websocket = websocket
 
                 # 启动消息处理循环
@@ -94,6 +113,7 @@ class WebsocketProtocol(Protocol):
                 if self.websocket is not websocket:
                     return False
                 self.connected = True
+                self._report(True)
                 return True
             except Exception as e:
                 await self._close_websocket()
@@ -129,6 +149,7 @@ class WebsocketProtocol(Protocol):
             if self.websocket is websocket:
                 self.websocket = None
                 self.connected = False
+                self._report(False)
                 if self.on_audio_channel_closed:
                     await self.on_audio_channel_closed()
 

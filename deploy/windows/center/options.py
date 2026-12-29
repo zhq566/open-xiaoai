@@ -3,15 +3,29 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
+import subprocess
 from tempfile import TemporaryDirectory
 from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values, set_key
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 import requests
 
 import manage as m
+import songloft_host as local
+import voice_route
+
+
+# Only expose these two lists from the same project defaults used by the bridge.
+def _word_defaults():
+    path = m.DEPLOY.parent / 'examples/xiaozhi/config.py'
+    wakeup = runpy.run_path(str(path))['APP_CONFIG']['wakeup']
+    return {key: wakeup[key] for key in ('keywords', 'exit_words')}
+
+
+WORD_DEFAULTS = _word_defaults()
 
 
 class Problem(Exception):
@@ -20,18 +34,42 @@ class Problem(Exception):
 
 class Options(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, allow_inf_nan=False)
-    model: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$')
+    voice_mode: Literal['local', 'official', 'custom'] = 'local'
+    voice_ws: str = Field(default='', max_length=512)
+    voice_ota: str = Field(default='', max_length=512)
+    voice_device: str = Field(default='', pattern=r'^(?:([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})?$')
+    model_provider: Literal['deepseek', 'openai_compatible'] = 'deepseek'
+    model_base_url: str = Field(default='', max_length=512)
+    model: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$')
     songloft: bool
     netease_metadata: bool
     netease_live_search: bool
     auto_recover: bool = False
-    keywords: list[str] = Field(default_factory=list, max_length=16)
+    songloft_autostart: bool = False
+    songloft_recover: bool = False
+    keywords: list[str] = Field(default_factory=lambda: list(WORD_DEFAULTS['keywords']), min_length=1, max_length=16)
+    exit_words: list[str] = Field(default_factory=list, max_length=16)
+    wake_threshold: float | None = Field(default=None, ge=.01, le=.99)
     wake_timeout: int = Field(default=20, ge=5, le=120)
     asr_threads: int = Field(default=2, ge=1, le=16)
     vad_threshold: float = Field(default=.1, ge=.01, le=.99)
     output: Literal['native_xiaomi', 'edge'] = 'native_xiaomi'
 
-    @field_validator('keywords')
+    @model_validator(mode='after')
+    def provider(self):
+        if self.voice_mode == 'custom' or self.voice_ws:
+            voice_route.validate_url(self.voice_ws)
+        if self.voice_ota:
+            voice_route.validate_url(self.voice_ota, ota=True)
+        if self.model_provider == 'deepseek':
+            if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}', self.model):
+                raise ValueError('invalid DeepSeek model')
+            self.model_base_url = ''
+        else:
+            self.model_base_url = m.model_endpoint(self.model_dump())[0]
+        return self
+
+    @field_validator('keywords', 'exit_words')
     @classmethod
     def words(cls, values):
         words = list(dict.fromkeys(' '.join(v.lower().split()) for v in values))
@@ -41,6 +79,9 @@ class Options(BaseModel):
 
 
 class Change(Options):
+    script_choice: str = Field(default='', max_length=80)
+    voice_token: SecretStr = SecretStr('')
+    clear_voice_token: bool = False
     url: str = Field(max_length=512)
     token: SecretStr = SecretStr('')
     key: SecretStr = SecretStr('')
@@ -65,52 +106,95 @@ def paths():
     return m.HERE / '.env', m.DEPLOY / 'xiaozhi/.env', m.HERE / 'settings.local.json'
 
 
-def values():
-    ai, song, _ = paths()
+def values(cfg=None):
+    _, song, _ = paths()
     def get(path):
         return dotenv_values(path, encoding='utf-8-sig', interpolate=False)
     def read(source, name):
         return (os.getenv(name) or source.get(name) or '').strip()
     data = get(song)
     return (root_url(read(data, 'SONGLOFT_URL')), read(data, 'SONGLOFT_TOKEN'),
-            read(get(ai), 'DEEPSEEK_API_KEY'))
+            m.model_key(m.settings() if cfg is None else cfg))
 
 
 def current(cfg):
-    return Options.model_validate({k: cfg[k] for k in Options.model_fields if k in cfg})
+    fields = {k: cfg[k] for k in Options.model_fields if k in cfg}
+    if fields.get('keywords') == []:  # Legacy settings used [] to mean project defaults.
+        del fields['keywords']
+    return Options.model_validate(fields)
 
 
 def public():
     cfg = m.settings()
-    url, token, key = values()
+    url, token, key = values(cfg)
+    custom = dict(cfg, voice_mode='custom')
     return dict(**current(cfg).model_dump(), url=url, has_token=bool(token), has_key=bool(key),
+                has_voice_token=bool(cfg.get('voice_ws') and voice_route.credential(custom, m.HERE)),
+                official_ws=voice_route.OFFICIAL, official_ota=voice_route.OFFICIAL_OTA, local_ws=voice_route.LOCAL,
+                songloft_script=cfg.get('songloft_script', ''), word_defaults=WORD_DEFAULTS,
                 speaker_lan=cfg['speaker_lan'], pending=(m.RUN / 'pending-restart').exists())
 
 
 def save(change):
     cfg = m.settings()
-    old, _, _ = values()
+    old, _, _ = values(cfg)
+    if change.script_choice:
+        from .script_picker import selected
+        cfg['songloft_script'] = selected(change.script_choice)
     url = root_url(change.url)
     token = change.token.get_secret_value().strip()
     key = change.key.get_secret_value().strip()
-    if any(s and not re.fullmatch(r'[!-~]{1,4096}', s) for s in (token, key)):
+    voice_token = change.voice_token.get_secret_value().strip()
+    if any(s and not re.fullmatch(r'[!-~]{1,4096}', s) for s in (token, key, voice_token)):
         raise Problem('凭据不可包含空格、换行或非 ASCII 字符。')
     if url != old and not (url and token):
         raise Problem('更换 Songloft 地址必须同时填写新令牌。')
     if ((url != old and os.getenv('SONGLOFT_URL')) or (token and os.getenv('SONGLOFT_TOKEN'))
-            or (key and os.getenv('DEEPSEEK_API_KEY'))):
+            or (key and change.model_provider == 'deepseek' and os.getenv('DEEPSEEK_API_KEY'))):
         raise Problem('该项由系统环境变量覆盖，请先在 Windows 中修改。')
-    update = change.model_dump(include=set(Options.model_fields))
+    before = current(cfg).model_dump()
+    # Older tabs may not know new fields. Only change explicitly submitted options.
+    update = before | change.model_dump(include=set(Options.model_fields), exclude_unset=True)
+    if update['voice_mode'] != 'custom':
+        if voice_token or change.clear_voice_token:
+            raise Problem('只能在自定义小智模式下修改访问令牌。')
+        for name in ('voice_ws', 'voice_ota', 'voice_device'):
+            update[name] = before[name]
+    if voice_token and change.clear_voice_token:
+        raise Problem('不能同时填写和清除小智访问令牌。')
+    if change.model_provider != before['model_provider'] and 'model_provider' not in change.model_fields_set:
+        raise Problem('模型设置已更改，请刷新管理页面。')
+    update['model_base_url'] = change.model_base_url
+    compatible = update['model_provider'] == 'openai_compatible'
+    if compatible:
+        base, loopback = m.model_endpoint(update)
+        if not loopback and not key and (base != before['model_base_url'] or not m.model_key(update)):
+            raise Problem('首次使用或更换兼容服务地址时，请填写该服务的 API 密钥。')
     if update['netease_live_search']:
         update['netease_metadata'] = True
-    before = current(cfg).model_dump()
-    restart = bool(key or token or any(before[k] != v for k, v in update.items() if k != 'auto_recover'))
+    if not update['songloft']:
+        update['songloft_autostart'] = False
+    if update['songloft_autostart']:
+        try:
+            local.trusted_script(cfg)
+            local.local_port(url)
+        except local.StartupError as exc:
+            raise Problem(str(exc)) from None
+    else:
+        update['songloft_recover'] = False
+    immediate = {'auto_recover', 'songloft_autostart', 'songloft_recover'}
+    restart = bool(key or token or voice_token or change.clear_voice_token
+                   or any(before[k] != v for k, v in update.items() if k not in immediate))
     ai, song, settings = paths()
     edits = {settings: {**cfg, **update}}
     if token:
         edits[song] = {'SONGLOFT_URL': url, 'SONGLOFT_TOKEN': token}
-    if key:
+    if compatible and (key or base != before['model_base_url']):
+        edits[ai] = {'XIAOAI_OPENAI_BASE_URL': base, 'XIAOAI_OPENAI_API_KEY': key}
+    elif key:
         edits[ai] = {'DEEPSEEK_API_KEY': key}
+    if voice_token or change.clear_voice_token or update['voice_ws'] != before['voice_ws']:
+        edits.setdefault(ai, {}).update(XIAOAI_VOICE_WS=update['voice_ws'], XIAOAI_VOICE_TOKEN=voice_token)
     # Stage only inside ignored storage, preserve unrelated dotenv entries and roll back on I/O errors.
     with TemporaryDirectory(dir=m.RUN) as temp:
         pending, originals = {}, {}
@@ -157,8 +241,42 @@ def request(url, bearer='', timeout=4):
             return response.json()
 
 
+def check_voice():
+    with m.manager_lock():
+        cfg = m.settings()
+        voice_route.endpoints(cfg)
+        link = m.voice_link(m.process('bridge'))
+        pending = (m.RUN / 'pending-restart').exists()
+        if not pending and link.get('mode') == cfg.get('voice_mode', 'local') and link.get('connected'):
+            return '桥接已完成小智握手，当前连接在线。'
+        if cfg.get('voice_mode', 'local') == 'local':
+            gateway = m.process('gateway')
+            if gateway and m.owns_ports(gateway, 'gateway', cfg):
+                health = request('http://127.0.0.1:18003/health', timeout=2)
+                if health.get('devices'):
+                    return '本地网关已连接小智客户端，未发起新会话。'
+        if (link.get('connected') and pending and cfg.get('voice_mode') == link.get('mode')
+                and cfg.get('voice_mode') != 'local'):
+            raise Problem('桥接仍在使用旧配置，请先全部重启或停止桥接再测试，避免重复设备上线。')
+        exe = m.RUN / 'bridge/Scripts/python.exe'
+        if not exe.is_file():
+            raise Problem('请先安装 Windows 桥接运行环境。')
+        try:
+            result = subprocess.run([str(exe), '-X', 'utf8', str(m.HERE / 'voice_route.py')],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=13, cwd=m.RUN)
+        except subprocess.TimeoutExpired:
+            raise Problem('小智握手超时，请检查地址及网络。') from None
+        if result.returncode:
+            raise Problem('小智握手失败，请检查 WebSocket 地址、服务状态、设备绑定和令牌。')
+        return '小智 WebSocket 握手成功，未发送语音。此测试不验证 OTA 或对话。'
+
+
 def check(kind):
-    url, token, key = values()
+    if kind == 'voice':
+        return check_voice()
+    cfg = m.settings()
+    url, token, key = values(cfg)
     if kind == 'songloft':
         if not url or not token:
             raise Problem('请先保存 Songloft 地址与令牌。')
@@ -166,10 +284,11 @@ def check(kind):
         if not isinstance(data, dict) or 'songs' not in data:
             raise Problem('未收到有效的曲库响应。')
         return '曲库认证成功'
-    if not key:
-        raise Problem('尚未配置 DeepSeek 密钥。')
-    data = request('https://api.deepseek.com/models', key, timeout=8)
+    base, loopback = m.model_endpoint(cfg)
+    if not key and not loopback:
+        raise Problem('尚未配置当前模型服务的密钥。')
+    data = request(base + '/models', key, timeout=8)
     if not isinstance(data, dict) or not isinstance(data.get('data'), list):
-        raise Problem('模型列表响应异常。')
-    return ('密钥有效，模型在列表中' if any(x.get('id') == m.settings()['model'] for x in data['data'])
-            else '密钥有效，但列表中未找到所选模型')
+        raise Problem('未收到兼容的模型列表，请检查基础地址及 /models 支持。')
+    found = any(isinstance(x, dict) and x.get('id') == cfg['model'] for x in data['data'])
+    return '连接成功，列表中包含所选模型。' if found else '连接成功，但列表中未找到所选模型。'

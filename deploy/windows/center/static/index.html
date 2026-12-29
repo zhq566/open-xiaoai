@@ -36,7 +36,7 @@
         <div class="title">
           <div>
             <h1>服务概览</h1>
-            <p>Windows 本机 · 127.0.0.1:59420</p>
+            <p id="mode-status">Windows 本机 · 127.0.0.1:59420</p>
           </div>
           <div class="buttons">
             <button data-action="start" class="primary">▷ 全部启动</button
@@ -93,20 +93,18 @@
             ><button data-tab="logs" class="link">查看日志 →</button>
           </div>
         </div>
-        <p class="note">
-          Hermes 与语音网关共享临时密钥，使用全部启停；桥接可以单独操作。停止核心服务不会退出管理中心或
-          Songloft。
-        </p>
+        <p class="note" id="mode-note"></p>
         <div class="split">
           <article>
             <label class="toggle"
               >登录 Windows 后启动<input id="startup" type="checkbox" role="switch"
             /></label>
-            <p>仅当前用户。启动管理中心和三个核心服务，Songloft 需另行启动。</p>
+            <p id="login-order">仅当前用户登录后生效，不是系统服务。</p>
           </article>
           <article>
             <div class="toggle">故障恢复<button class="link" data-tab="settings">前往配置 →</button></div>
             <p id="recovery">默认关闭</p>
+            <p id="song-recovery"></p>
           </article>
         </div>
       </section>
@@ -147,6 +145,7 @@
               检查已保存的 Songloft 令牌能否读取曲库。网易云仅显示匹配信息，请在已登录的播放器中验证播放。
             </p>
             <button data-check="songloft">测试曲库连接</button>
+            <p class="check-result" role="status"></p>
             <p id="queue"></p>
           </article>
         </div>
@@ -159,9 +158,58 @@
           </div>
         </div>
         <form id="options" autocomplete="off">
+          <article id="voice-settings" tabindex="-1">
+            <h2>小智 · 语音服务模式</h2>
+            <label
+              >服务模式<select name="voice_mode">
+                <option value="local">本地智能 · Voice Gateway + Hermes</option>
+                <option value="official">小智 AI 官方云</option>
+                <option value="custom">自定义小智服务端</option>
+              </select></label
+            >
+            <p id="mode-help"></p>
+            <p id="preset-urls"></p>
+            <div id="voice-custom" hidden>
+              <div class="pair">
+                <label
+                  >WebSocket 地址<input
+                    type="url"
+                    name="voice_ws"
+                    maxlength="512"
+                    placeholder="wss://example.org/xiaozhi/v1/"
+                /></label>
+                <label
+                  >OTA 地址（可选）<input
+                    type="url"
+                    name="voice_ota"
+                    maxlength="512"
+                    placeholder="https://example.org/xiaozhi/ota/"
+                /></label>
+                <label
+                  >访问令牌（可选）<input type="password" name="voice_token" autocomplete="new-password"
+                /></label>
+                <label
+                  >设备 ID（可选）<input
+                    name="voice_device"
+                    maxlength="17"
+                    placeholder="自动生成，或填 02:xx:xx:xx:xx:xx"
+                /></label>
+              </div>
+              <label class="toggle"
+                >清除已保存的小智令牌<input type="checkbox" name="clear_voice_token"
+              /></label>
+              <p>
+                仅填令牌本身。更换 WebSocket 地址后留空将清除旧令牌。公网须使用 WSS / HTTPS，内网 IP
+                可使用明文 WS / HTTP，请只连接可信设备。地址不可包含查询参数。
+              </p>
+            </div>
+            <p>保存后请全部重启。测试使用已保存地址和设备 ID，不发送音频，不检查 OTA。</p>
+            <button type="button" data-check="voice">测试已保存的小智连接</button>
+            <p class="check-result" role="status"></p>
+          </article>
           <div class="split">
-            <article>
-              <h2>音乐服务</h2>
+            <article id="settings-songloft" tabindex="-1">
+              <h2>Songloft · 曲库与检索</h2>
               <label class="toggle"
                 >启用 Songloft<input name="songloft" type="checkbox" role="switch" /></label
               ><label>曲库根地址<input name="url" type="url" placeholder="http://127.0.0.1:58091" /></label
@@ -174,54 +222,113 @@
               /></label>
               <p>开启后将自动包含已同步歌单，并可能发送音乐关键词至插件。</p>
               <button type="button" data-check="songloft">验证已保存的令牌</button>
+              <p class="check-result" role="status"></p>
             </article>
-            <article>
-              <h2>语音与唤醒</h2>
-              <label
-                >唤醒词（每行一个，留空沿用项目默认）<textarea
-                  name="keywords"
-                  rows="3"
-                  placeholder="你好小智"
-                ></textarea>
-              </label>
-              <div class="pair">
-                <label
-                  >会话超时 / 秒<input type="number" min="5" max="120" required name="wake_timeout" /></label
-                ><label>识别线程<input type="number" min="1" max="16" required name="asr_threads" /></label>
+            <article id="settings-bridge" tabindex="-1">
+              <h2>Open-XiaoAI Bridge · 唤醒与对话</h2>
+              <div class="toggle">唤醒词 <span id="word-count"></span></div>
+              <p>可直接编辑或删除，至少保留 1 个。每个 2–24 个字符，仅支持中文、英文和空格。</p>
+              <div id="wake-words"></div>
+              <div class="buttons">
+                <button type="button" id="add-word">＋ 添加唤醒词</button>
+                <button type="button" id="restore-words" class="link">恢复默认词</button>
               </div>
               <label
-                >语音检测阈值 · 越低越灵敏<input
-                  type="number"
-                  min="0.01"
-                  max="0.99"
-                  step="0.01"
-                  required
-                  name="vad_threshold" /></label
-              ><label
+                >退出词（每行一个，留空使用默认词）<textarea name="exit_words" rows="2"></textarea>
+              </label>
+              <p id="default-exit_words"></p>
+              <div class="pair">
+                <label
+                  >唤醒检测阈值<input
+                    type="number"
+                    name="wake_threshold"
+                    min="0.01"
+                    max="0.99"
+                    step="0.01"
+                    placeholder="项目默认 0.2"
+                /></label>
+                <label
+                  >语音检测阈值<input
+                    type="number"
+                    min="0.01"
+                    max="0.99"
+                    step="0.01"
+                    required
+                    name="vad_threshold"
+                /></label>
+              </div>
+              <p>降低唤醒阈值更容易唤醒，也更容易误触发。语音阈值用于判断是否有人说话。</p>
+              <label
+                >静音退出等待 / 秒<input type="number" min="5" max="120" required name="wake_timeout"
+              /></label>
+              <p>保存后请在概览中「全部重启」。局域网监听只能在本机配置文件中开启。</p>
+            </article>
+            <article id="settings-gateway" tabindex="-1">
+              <h2>Voice Gateway · 识别与输出</h2>
+              <label>本地识别线程<input type="number" min="1" max="16" required name="asr_threads" /></label>
+              <label
                 >语音输出<select name="output">
                   <option value="native_xiaomi">小爱原生语音</option>
                   <option value="edge">Edge 在线合成（发送播报文本到云端）</option>
                 </select></label
               >
-              <p>修改后需全部重启。局域网监听只能在本机配置文件中开启。</p>
+              <p>网关与 Hermes 共享临时密钥，修改后请使用「全部重启」。</p>
+            </article>
+            <article id="settings-hermes" tabindex="-1">
+              <h2>Hermes Agent · 对话模型</h2>
+              <label
+                >服务类型<select name="model_provider">
+                  <option value="deepseek">DeepSeek 官方</option>
+                  <option value="openai_compatible">OpenAI 兼容 · Chat Completions</option>
+                </select></label
+              >
+              <div id="custom-model" hidden>
+                <label
+                  >API 基础地址（Base URL）<input
+                    type="url"
+                    name="model_base_url"
+                    maxlength="512"
+                    placeholder="https://api.openai.com/v1"
+                /></label>
+                <p>
+                  填写服务商提供的基础地址，不含 /chat/completions。远程仅支持 HTTPS，本机可用
+                  http://127.0.0.1:11434/v1。
+                </p>
+              </div>
+              <label>模型名称 / ID<input name="model" maxlength="160" required /></label>
+              <label>API 密钥<input type="password" autocomplete="new-password" name="key" /></label>
+              <p id="key-hint"></p>
+              <p>仅向已保存的服务查询模型列表，不发起对话。</p>
+              <button type="button" data-check="model">验证已保存的模型连接</button>
+              <p class="check-result" role="status"></p>
             </article>
             <article>
-              <h2>AI 对话 · DeepSeek</h2>
-              <label>模型名称<input name="model" maxlength="80" required /></label
-              ><label>API 密钥<input type="password" autocomplete="new-password" name="key" /></label>
-              <p>此检查仅向 DeepSeek 请求模型列表，不发起对话。</p>
-              <button type="button" data-check="deepseek">验证已保存的密钥</button>
-            </article>
-            <article>
-              <h2>服务维护</h2>
+              <h2>Songloft · 本机启动</h2>
               <label class="toggle"
-                >进程异常退出后恢复<input name="auto_recover" type="checkbox" role="switch"
+                >联动启动 Songloft<input name="songloft_autostart" type="checkbox" role="switch"
+              /></label>
+              <p id="script-path"></p>
+              <button type="button" id="pick-script">选择启动脚本…</button>
+              <p id="pick-result" role="status"></p>
+              <p>
+                在 Windows 文件选择框中选择可信的 Songloft 安装目录下的
+                start.bat，保存后生效。启动语音服务前先复用或启动曲库，最多等待 90 秒。
+              </p>
+              <label class="toggle"
+                >Songloft 退出后恢复<input name="songloft_recover" type="checkbox" role="switch"
+              /></label>
+              <p>手动退出也会触发恢复，维护前请先关闭并保存。「全部停止」不影响 Songloft。</p>
+            </article>
+            <article>
+              <h2>管理中心 · 服务维护</h2>
+              <label class="toggle"
+                >语音服务退出后恢复<input name="auto_recover" type="checkbox" role="switch"
               /></label>
               <p>
-                仅管理中心运行时有效，连续最多尝试 3 次。手动停机后暂停，正常启动后重新监控。不会启动或停止
-                Songloft。
+                手动停止语音服务后暂停语音恢复。两类恢复只在中心运行时有效，各最多尝试 3 次，稳定 5
+                分钟后重置。
               </p>
-              <p>登录自启可以在运行概览中单独设置。</p>
+              <p>登录自启在运行概览中单独设置。联动与恢复开关保存即生效，无需重启。</p>
             </article>
           </div>
           <div class="save">

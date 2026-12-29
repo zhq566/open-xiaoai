@@ -9,9 +9,22 @@ DEPLOY = HERE.parent
 RUN = HERE / '.runtime'
 
 
+def apply_voice_settings(config, settings):
+    wake = config['wakeup']
+    for key in ('keywords', 'exit_words'):
+        if settings.get(key):
+            wake[key] = settings[key]
+    if settings.get('wake_threshold') is not None:
+        wake['keyword_thresholds'] = dict.fromkeys(wake['keywords'], settings['wake_threshold'])
+    if 'wake_timeout' in settings:
+        wake['timeout'] = settings['wake_timeout']
+    if 'vad_threshold' in settings:
+        config['vad']['threshold'] = settings['vad_threshold']
+
+
 def bridge():
     import json
-    import uuid
+    import voice_route
     from dotenv import dotenv_values
 
     root = DEPLOY.parent / 'examples' / 'xiaozhi'
@@ -20,21 +33,24 @@ def bridge():
     from config import APP_CONFIG
 
     settings = json.loads((HERE / 'settings.local.json').read_text(encoding='utf-8-sig'))
-    if settings.get('keywords'):
-        APP_CONFIG['wakeup']['keywords'] = settings['keywords']
-    if 'wake_timeout' in settings:
-        APP_CONFIG['wakeup']['timeout'] = settings['wake_timeout']
-    if 'vad_threshold' in settings:
-        APP_CONFIG['vad']['threshold'] = settings['vad_threshold']
+    apply_voice_settings(APP_CONFIG, settings)
     os.environ.update(CLI='true', OPEN_XIAOAI_MODEL_DIR=str(RUN / 'models'),
                       OPEN_XIAOAI_BIND_HOST='0.0.0.0' if settings['speaker_lan'] is True else '127.0.0.1',
                       OPEN_XIAOAI_HEALTH_LOG=str(RUN / 'bridge-health.jsonl'))
-    # Keep this installation's device ID stable without writing the host MAC into tracked config.py.
-    identity = RUN / 'device-id'
-    if not identity.exists():
-        identity.write_text('02:' + uuid.uuid4().bytes[:5].hex(':'), encoding='ascii')
-    APP_CONFIG['xiaozhi'].update(WEBSOCKET_URL='ws://127.0.0.1:18000/xiaozhi/v1/',
-                                 OTA_URL='', WEBSOCKET_ACCESS_TOKEN='', DEVICE_ID=identity.read_text().strip())
+    APP_CONFIG['xiaozhi'].update(voice_route.network(settings, HERE, RUN))
+    mode = settings.get('voice_mode', 'local')
+
+    def report(connected):
+        path = RUN / 'voice-link.json'
+        temp = path.with_suffix('.tmp')
+        try:
+            temp.write_text(json.dumps(dict(pid=os.getpid(), mode=mode, connected=connected)), 'ascii')
+            temp.replace(path)
+        except OSError:
+            pass  # Monitoring must not take down a live session.
+
+    APP_CONFIG['xiaozhi']['LINK_STATUS'] = report
+    report(False)
     music = APP_CONFIG['music']
     music['enabled'] = settings['songloft'] is True
     if music['enabled']:

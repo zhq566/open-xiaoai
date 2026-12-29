@@ -200,6 +200,16 @@ article {
 article {
   padding: 22px;
 }
+#voice-settings {
+  margin-bottom: 16px;
+}
+#options article:focus {
+  outline: 2px solid #51a890;
+}
+#options article {
+  scroll-margin-top: 20px;
+  overflow-wrap: anywhere;
+}
 article p {
   margin: 8px 0 13px;
 }
@@ -308,6 +318,25 @@ label {
   display: block;
   margin: 13px 0 0;
   font-weight: 550;
+}
+.word-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+}
+.word-row input {
+  min-width: 0;
+}
+.word-row button {
+  flex-shrink: 0;
+}
+.check-result:not(.bad) {
+  color: var(--green);
+}
+.check-result:empty,
+#pick-result:empty {
+  display: none;
 }
 .toggle {
   font-size: 15px;

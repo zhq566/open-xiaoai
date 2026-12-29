@@ -51,7 +51,9 @@ async def local_only(req: Request, next_handler):
 @app.exception_handler(RequestValidationError)
 async def invalid(req, exc):
     # FastAPI's default response includes rejected inputs, which could be credentials.
-    return error('参数无效，请检查数值范围、模型名和唤醒词。', 422)
+    if any('keywords' in issue['loc'] for issue in exc.errors()):
+        return error('请保留 1–16 个唤醒词，每个 2–24 个字符，仅限中文、英文和空格。', 422)
+    return error('请检查小智地址、设备 ID、模型及语音参数。公网请使用 WSS / HTTPS。', 422)
 
 
 @app.exception_handler(options.Problem)
@@ -82,7 +84,7 @@ def config():
 @app.get('/api/status')
 def status():
     return dict(**monitor.snapshot(), busy=supervisor.busy, message=supervisor.message,
-                failed=supervisor.failed, attempts=supervisor.attempts,
+                failed=supervisor.failed, attempts=supervisor.attempts, song_attempts=supervisor.song_attempts,
                 pending=(m.RUN / 'pending-restart').exists(), paused=(m.RUN / 'manual-stop').exists())
 
 
@@ -92,7 +94,8 @@ def logs(name: Literal['hermes', 'gateway', 'bridge', 'center']):
 
 
 @app.post('/api/services/{action}')
-def control(action: Literal['start', 'stop', 'restart', 'bridge-start', 'bridge-stop', 'bridge-restart']):
+def control(action: Literal['start', 'stop', 'restart', 'bridge-start', 'bridge-stop', 'bridge-restart',
+                            'songloft-start']):
     supervisor.submit(action)
     return {'message': '已接收操作，请等待状态更新。'}
 
@@ -105,6 +108,12 @@ def save(change: options.Change):
         return options.save(change)
 
 
+@app.post('/api/songloft/pick-script')
+def choose_script():
+    from .script_picker import pick
+    return pick()
+
+
 @app.post('/api/startup/{action}')
 def set_startup(action: Literal['on', 'off']):
     with m.manager_lock():
@@ -112,7 +121,7 @@ def set_startup(action: Literal['on', 'off']):
 
 
 @app.post('/api/check/{kind}')
-def check(kind: Literal['songloft', 'deepseek']):
+def check(kind: Literal['songloft', 'deepseek', 'model', 'voice']):
     return {'message': options.check(kind)}
 
 
