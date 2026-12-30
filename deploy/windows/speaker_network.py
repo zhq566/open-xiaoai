@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import psutil
 
 import manage as m
+import songloft_host as local
 
 PRIVATE = tuple(map(IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 
@@ -70,7 +71,7 @@ def program():
     raise NetworkError('无法确认 Bridge 解释器，请先完成 Windows 安装。')
 
 
-def command(action, host='', speaker='', music=False):
+def command(action, host='', speaker='', music=False, *, song=None):
     if action not in ('Check', 'Apply', 'Remove'):
         raise NetworkError('不支持的防火墙操作。')
     # Batch startup uses the gateway interpreter and must not depend on the panel's pywin32.
@@ -82,14 +83,25 @@ def command(action, host='', speaker='', music=False):
     args = [str(system / 'WindowsPowerShell/v1.0/powershell.exe'), '-NoLogo', '-NoProfile', '-NonInteractive',
             '-ExecutionPolicy', 'RemoteSigned', '-File', str(script), '-Action', action,
             '-Owner', hashlib.sha256(str(m.HERE).lower().encode()).hexdigest()[:16]]
+    if song is not None:
+        args += ['-Target', 'Songloft']
     if action != 'Remove':
         validate(host, speaker, interfaces())
-        args += ['-LocalIP', host, '-SpeakerIP', speaker, '-Program', program(), '-Music', str(int(music))]
+        args += ['-LocalIP', host, '-SpeakerIP', speaker]
+        if song is None:
+            args += ['-Program', program(), '-Music', str(int(music))]
+        else:
+            exe, port = song
+            args += ['-Program', str(exe), '-SongPort', str(port)]
     return args
 
 
 def inspect_rules(host, speaker, music):
     args = command('Check', host, speaker, music)
+    return read_report(args)
+
+
+def read_report(args):
     try:
         output = subprocess.check_output(args, timeout=24, cwd=Path(args[0]).parent,
             creationflags=subprocess.CREATE_NO_WINDOW, stderr=subprocess.DEVNULL, encoding='utf8')
@@ -149,13 +161,86 @@ def live():
     return result
 
 
+# Songloft is a separate listener, not another port of the Python bridge.
+LOCAL_SERVICES = {8642: 'Hermes', 18000: '语音网关', 18003: '网关状态', 59420: '管理中心'}
+
+
+def listeners():
+    try:
+        return [c for c in psutil.net_connections('tcp') if c.status == psutil.CONN_LISTEN]
+    except (psutil.Error, OSError):
+        raise NetworkError('无法读取本机 TCP 监听状态。') from None
+
+
+def local_services(connections):
+    rows = []
+    for port, name in LOCAL_SERVICES.items():
+        addresses = {c.laddr.ip for c in connections if c.laddr.port == port}
+        state = 'stopped' if not addresses else 'local' if addresses <= {'127.0.0.1', '::1'} else 'external'
+        rows.append(dict(name=name, port=port, state=state))
+    return rows
+
+
+def song_target(cfg):
+    if not cfg.get('songloft') or not cfg.get('netease_speaker_cast'):
+        return None, '未开启在线音箱播放，无需额外放行。'
+    try:
+        port = local.local_port(local.instance_url(m.DEPLOY))
+    except local.StartupError:
+        return None, '非本机直连地址，请在 Songloft 所在主机检查防火墙。'
+    if port < 1024 or port in LOCAL_SERVICES or port in (4399, 4400):
+        return None, 'Songloft 端口受限或与项目端口冲突，禁止自动放行。'
+    try:
+        path = local.trusted_script(cfg).with_name(local.EXE)
+    except (local.StartupError, OSError, RuntimeError):
+        return None, '无法验证本机程序，请在配置管理中选择 Songloft 启动脚本。'
+    return (path, port), ''
+
+
+def song_status(cfg, host, speaker, connections, *, apply=False):
+    target, message = song_target(cfg)
+    if not target:
+        if apply:
+            raise NetworkError(message)
+        return dict(message=message, required=bool(cfg.get('songloft') and cfg.get('netease_speaker_cast')))
+    path, port = target
+    matches = [c for c in connections if c.laddr.port == port]
+    try:
+        owners = {c.pid for c in matches}
+        verified = len(owners) == 1 and None not in owners and Path(psutil.Process(next(iter(owners))).exe()) == path
+    except (psutil.Error, OSError):
+        verified = False
+    listening = verified and any(c.laddr.ip in ('0.0.0.0', '::', host) for c in matches)
+    if not matches:
+        message = '未监听，请先启动 Songloft。'
+    elif not verified:
+        message = '监听程序与本机已配置程序不符，拒绝放行。'
+    elif not listening:
+        message = '未在所选网卡监听，请检查 Songloft 监听地址。'
+    args = command('Check', host, speaker, song=target)
+    report = read_report(args)
+    if apply and not report['ok']:
+        if not listening:
+            raise NetworkError(message)
+        if report.get('legacy') or report.get('collision'):
+            raise NetworkError('检测到手工或冲突的 Songloft 规则，请人工核对，不会覆盖。')
+        if not report.get('policy'):
+            raise NetworkError('请使用专用网络并确认防火墙允许本机规则。')
+        elevate(command('Apply', host, speaker, song=target))
+        report = read_report(args)
+    return dict(port=port, listening=listening, message=message, rules=report, required=True)
+
+
 def current():
     cfg = m.settings()
     cards = interfaces()
     state = live()
     host = urlsplit(cfg.get('speaker_base_url', '')).hostname
     ip = cfg.get('speaker_ip') or state['peer'] or ''
+    target, message = song_target(cfg)
     return dict(cards=cards, enabled=cfg['speaker_lan'], music=cfg['songloft'],
+                song_port=target[1] if target else None, song_message=message,
+                services=local_services(listeners()),
                 host=host if private(host) else '', speaker=ip if private(ip) else '', live=state)
 
 
@@ -185,6 +270,9 @@ def save(cfg, enabled, host='', speaker=''):
 
 def operate(action, host, speaker, music):
     cfg = m.settings()
+    if action == 'song-remove':
+        elevate(command('Remove', song=()))
+        return dict(removed=True)
     if action == 'disable':
         return dict(changed=save(cfg, False))
     if action == 'remove':
@@ -211,7 +299,17 @@ def operate(action, host, speaker, music):
         if not report['ok']:
             raise NetworkError('规则未通过检查，请先配置或修复防火墙。')
         return dict(changed=save(cfg, True, host, speaker))
-    return dict(rules=report, live=live())
+    state = live()
+    if action == 'song-apply':
+        if not report['ok'] or not cfg.get('speaker_lan'):
+            raise NetworkError('请先检查桥接防火墙并保存局域网接入设置。')
+        saved_host = urlsplit(cfg.get('speaker_base_url', '')).hostname
+        if (host != saved_host or speaker != (cfg.get('speaker_ip') or state['peer'])
+                or state['peer'] and state['peer'] != speaker):
+            raise NetworkError('所选地址与已保存的接入设置或已连接的音箱不一致。')
+    connections = listeners()
+    song = song_status(cfg, host, speaker, connections, apply=action == 'song-apply')
+    return dict(rules=report, live=state, song=song, services=local_services(connections))
 
 
 def preflight(cfg):

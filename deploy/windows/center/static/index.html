@@ -124,16 +124,16 @@
             <div class="net-address"><small>音箱连接地址 · 写入音箱的 server.txt</small><strong id="net-ws">—</strong>
               <button id="net-copy" class="link">复制连接地址</button></div>
             <div class="net-address"><small>家庭音乐地址 · 自动生成</small><strong id="net-media">—</strong></div>
+            <div class="net-address"><small>Songloft · 音箱直接访问</small><strong id="net-song">—</strong></div>
           </article>
           <article>
             <h2>2 · 检查 Windows 防火墙</h2>
             <p id="net-scope"></p>
-            <div class="buttons"><button id="net-check">检查配置</button><button id="net-apply">配置 / 修复防火墙</button></div>
+            <div class="buttons"><button id="net-check">检查配置</button><button id="net-apply">配置 / 修复桥接规则</button></div>
             <p id="net-feedback" role="status" aria-live="polite"></p>
             <ul id="net-diagnostics"></ul>
-            <p>仅配置或移除规则时申请管理员权限。修复前请先停止桥接。不会关闭防火墙或开放管理中心。</p>
-            <button id="net-remove" class="warn">移除本项目规则</button>
-            <p>先关闭接入并保存，再停止或全部重启语音服务。手工规则不会移除。</p>
+            <p>修复桥接前请先停止桥接。移除前请关闭接入并保存，再停止或全部重启语音服务。手工规则只检查，不接管。</p>
+            <button id="net-remove" class="warn">移除托管桥接规则</button>
           </article>
         </div>
         <article>
@@ -142,6 +142,20 @@
           <div class="buttons"><button id="net-save" class="primary">保存接入设置</button><button data-tab="overview">返回运行概览</button></div>
           <p id="net-result" role="status" aria-live="polite"></p>
         </article>
+        <div class="split">
+          <article>
+            <h2>4 · Songloft 音箱播放</h2>
+            <p id="net-song-info"></p>
+            <p id="net-song-status" role="status" aria-live="polite"></p>
+            <div class="buttons"><button id="net-song-apply">配置 / 修复 Songloft 规则</button><button id="net-song-remove" class="warn">移除托管 Songloft 规则</button></div>
+            <p>仅授权指定音箱 IP 访问专用网卡上的 Songloft 程序。此端口也提供管理页面，请保留 IP 并保护账号。停用后可单独移除托管规则，不影响桥接。</p>
+          </article>
+          <article>
+            <h2>本机服务 · 无需放行</h2>
+            <p>这些端口只应在本机监听，不为音箱开放。若检测到对外监听，请检查程序绑定地址。</p>
+            <ul id="net-services"></ul>
+          </article>
+        </div>
       </section>
       <section id="music" hidden>
         <div class="title">

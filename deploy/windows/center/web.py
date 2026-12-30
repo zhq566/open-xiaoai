@@ -162,7 +162,8 @@ def network_state():
 
 
 @app.post('/api/network/{action}')
-def network_action(action: Literal['check', 'apply', 'enable', 'disable', 'remove'], change: NetworkChange):
+def network_action(action: Literal['check', 'apply', 'enable', 'disable', 'remove',
+                                   'song-apply', 'song-remove'], change: NetworkChange):
     if not supervisor.lock.acquire(blocking=False):
         raise options.Problem('请等待服务操作完成。')
     try:

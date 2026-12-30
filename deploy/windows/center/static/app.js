@@ -311,7 +311,13 @@ function networkPreview() {
   const ip = netHost.value;
   $('net-ws').textContent = ip ? `ws://${ip}:4399` : '请选择网卡';
   $('net-media').textContent = !network?.music ? '音乐未启用' : ip ? `http://${ip}:4400` : '请选择网卡';
-  $('net-scope').textContent = `仅允许指定音箱访问 TCP ${network?.music ? '4399、4400' : '4399'}。检查结果不代表已通过音箱实际连接。`;
+  $('net-scope').textContent = `桥接 TCP ${network?.music ? '4399、4400' : '4399'}。检查配置会同时核对 Songloft 和本机服务，不发起播放。`;
+  const port = network?.song_port;
+  $('net-song').textContent = port ? (ip ? `${ip}:${port}` : '请选择网卡') : '无需或无法自动配置';
+  $('net-song-info').textContent = network?.song_message || `TCP ${port} · 先启动 Songloft 并保存接入设置。可独立修复，无需停止桥接。`;
+  $('net-song-status').textContent = port ? '请点击「检查配置」核对放行范围。' : '';
+  $('net-song-status').classList.remove('bad');
+  network.songReport = null;
   $('net-diagnostics').replaceChildren();
   netMessage('');
   networkButtons();
@@ -326,8 +332,39 @@ function networkButtons() {
   $('net-apply').disabled = incomplete || !netEnable.checked;
   $('net-save').disabled = netEnable.checked && incomplete;
   $('net-remove').disabled = netEnable.checked || network.enabled;
+  const song = network.songReport;
+  $('net-song-apply').disabled = incomplete || !netEnable.checked || !network.enabled || !song?.listening ||
+    !song.rules?.policy || song.rules.ok || song.rules.legacy || song.rules.collision;
+  $('net-song-remove').disabled = !!song?.rules && !song.rules.managed;
 }
-function renderNetwork(report, live) {
+function renderLocalServices(services) {
+  const list = $('net-services');
+  list.replaceChildren();
+  const labels = {local: '仅本机', stopped: '未监听', external: '存在非回环监听，请核对'};
+  for (const row of services) {
+    list.append(element('li', `${row.name} · ${row.port} · ${labels[row.state]}`, row.state === 'external' ? 'bad' : ''));
+  }
+}
+function renderNetwork(report, live, song, services) {
+  renderLocalServices(services);
+  network.songReport = song;
+  const status = $('net-song-status');
+  const rules = song.rules;
+  const songOK = !song.required || (song.listening && rules?.ok);
+  status.classList.toggle('bad', !songOK);
+  const summary = [];
+  if (rules) {
+    summary.push(song.listening ? `TCP ${song.port} 正在监听` : song.message);
+    if (rules.collision) summary.push('同名规则冲突，需人工核对');
+    else if (rules.ok) summary.push(rules.legacy ? '手工放行已生效，不接管' : '托管放行已生效');
+    else {
+      const checks = {program: '程序', scope: '网卡与 IP', active: '生效状态', ports: '端口'};
+      const failed = Object.keys(checks).filter((k) => !rules.allow[k]).map((k) => checks[k]);
+      summary.push(!rules.policy ? '专用网络策略未通过' : `规则缺失或不符：${failed.join('、')}`);
+      if (rules.legacy) summary.push('请人工核对手工规则');
+    }
+  }
+  status.textContent = summary.join(' · ') || song.message;
   const {allow, guard} = report;
   const list = $('net-diagnostics');
   list.replaceChildren();
@@ -345,19 +382,27 @@ function renderNetwork(report, live) {
   if (network.music) line(live.music, live.music ? '4400 正在局域网监听' : '音乐端口未对外监听');
   const match = live.peer === netSpeaker.value.trim();
   line(match, match ? '指定音箱已连接' : live.peer ? '当前连接来自其他地址' : '音箱尚未连接，请检查客户端和目标地址');
+  if (song.required) line(songOK, songOK ? 'Songloft 放行及监听正常' : 'Songloft 请查看第 4 步');
+  if (!report.ok) netMessage('桥接规则未通过，请核对检查项。', true);
+  else if (!songOK) netMessage('桥接规则通过，Songloft 仍需检查。', true);
+  else if (services.some((s) => s.state === 'external')) netMessage('检测到本机服务对外监听，请核对下方端口。', true);
+  else netMessage('所需防火墙规则检查通过。接入设置需另行保存。');
 }
 async function speakerAction(action) {
   if (netBusy || !nonce) return;
   const host = netHost.value, speaker = netSpeaker.value.trim();
   if (action === 'apply' && !confirm(`只允许 ${speaker} 访问 ${host} 的 TCP ${network.music ? '4399、4400' : '4399'}，并阻止其他远端访问这些桥接端口。确认申请管理员授权？`)) return;
-  if (action === 'remove' && !confirm('仅移除本项目托管的两条音箱规则，不删除手工规则。确认申请管理员授权？')) return;
+  if (action === 'remove' && !confirm('仅移除托管桥接规则，不删除手工规则或 Songloft 规则。确认申请管理员授权？')) return;
+  if (action === 'song-apply' && !confirm(`仅允许 ${speaker} 在专用网卡访问 ${host} 上的 Songloft TCP ${network.songReport.port}，含管理页面。确认申请管理员授权？`)) return;
+  if (action === 'song-remove' && !confirm('只移除本项目托管的 Songloft 放行规则，音箱可能无法播放在线歌曲。手工规则不会删除。')) return;
   netBusy = true;
   networkButtons();
   const saving = ['enable', 'disable'].includes(action);
-  netMessage(['apply', 'remove'].includes(action) ? '正在检查规则，请留意 Windows 授权和确认窗口…' : '正在读取和检查…', false, saving);
+  netMessage(action.endsWith('apply') || action.endsWith('remove') ? '正在检查规则，请留意 Windows 授权和确认窗口…' : '正在读取和检查…', false, saving);
   try {
     if (action === 'read') {
       network = await api('network');
+      renderLocalServices(network.services);
       netHost.replaceChildren();
       const preferred = network.cards.filter((c) => !c.virtual);
       const selected = network.host || (preferred.length === 1 ? preferred[0].ip : '');
@@ -376,10 +421,10 @@ async function speakerAction(action) {
     $('net-diagnostics').replaceChildren();
     const data = await api('network/' + action, {host, speaker, music: network.music}, 180000);
     if (data.rules) {
-      renderNetwork(data.rules, data.live);
-      netMessage(data.rules.ok ? '防火墙规则检查通过。接入设置需另行保存。' : '规则未通过检查，请核对上方项目。', !data.rules.ok);
+      renderNetwork(data.rules, data.live, data.song, data.services);
     } else if (data.removed) {
-      netMessage('本项目托管规则已移除或不存在。手工规则未改动。');
+      networkPreview();
+      netMessage(`${action === 'song-remove' ? 'Songloft' : '桥接'} 托管规则已移除或不存在。手工规则未改动。`);
     } else {
       network.enabled = action === 'enable';
       netMessage(data.changed ? '已保存。请回到运行概览，全部启动或全部重启。' : '设置没有变化。', false, true);
@@ -394,7 +439,7 @@ async function speakerAction(action) {
   }
 }
 for (const el of [netHost, netSpeaker, netEnable]) el.oninput = networkPreview;
-for (const [id, action] of Object.entries({reload: 'read', check: 'check', apply: 'apply', remove: 'remove'}))
+for (const [id, action] of Object.entries({reload: 'read', check: 'check', apply: 'apply', remove: 'remove', 'song-apply': 'song-apply', 'song-remove': 'song-remove'}))
   $('net-' + id).onclick = () => speakerAction(action);
 $('net-save').onclick = () => speakerAction(netEnable.checked ? 'enable' : 'disable');
 $('net-copy').onclick = async () => {

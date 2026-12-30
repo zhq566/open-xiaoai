@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('Check','Apply','Remove')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{16}$')][string]$Owner,
     [string]$LocalIP, [string]$SpeakerIP, [string]$Program,
+    [ValidateSet('Bridge','Songloft')][string]$Target = 'Bridge',
+    [ValidateRange(0,65535)][int]$SongPort = 0,
     [ValidateSet(0,1)][int]$Music = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -14,6 +16,15 @@ $allowId = "OpenXiaoAI-$Owner-Speaker"
 $guardId = "OpenXiaoAI-$Owner-Guard"
 $ports = @('4399')
 if ($Music) { $ports += '4400' }
+$song = $Target -eq 'Songloft'
+if ($song) {
+    $allowId = "OpenXiaoAI-$Owner-Songloft"
+    $ports = @([string]$SongPort)
+    $group = "Open-XiaoAI Songloft $Owner"
+    $ruleIds = @($allowId)
+} else {
+    $ruleIds = @($allowId,$guardId)
+}
 
 function Get-Rule($id, $store = 'ActiveStore') {
     # NOT_FOUND is normal on first install. Never treat access denied as absence.
@@ -21,7 +32,7 @@ function Get-Rule($id, $store = 'ActiveStore') {
     catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw } }
 }
 function Owned($rule) {
-    return ($rule.Group -eq $group -and $rule.Description -eq $group -and $rule.Name -in @($allowId,$guardId))
+    return ($rule.Group -eq $group -and $rule.Description -eq $group -and $rule.Name -in $ruleIds)
 }
 function Confirm-Change($text) {
     Add-Type -AssemblyName System.Windows.Forms
@@ -58,12 +69,12 @@ function Address-Text([long]$number) {
 }
 
 $allow = Get-Rule $allowId
-$guard = Get-Rule $guardId
+$guard = if (!$song) { Get-Rule $guardId }
 $collision = [bool](($allow -and !(Owned $allow)) -or ($guard -and !(Owned $guard)))
 if ($Action -ne 'Check') {
     if ($collision) { exit 3 }
     $existing = @()
-    foreach ($id in @($allowId,$guardId)) {
+    foreach ($id in $ruleIds) {
         $item = Get-Rule $id 'PersistentStore'
         if ($item) {
             if (!(Owned $item)) { exit 3 }
@@ -76,7 +87,7 @@ if ($Action -eq 'Remove') {
         Confirm-Change "Remove only this installation's managed speaker rules?`n$group"
         foreach ($item in $existing) { $item | Remove-NetFirewallRule }
     }
-    if ((Get-Rule $allowId) -or (Get-Rule $guardId)) { exit 1 }
+    foreach ($id in $ruleIds) { if (Get-Rule $id) { exit 1 } }
     exit 0
 }
 $pc = Address-Number $LocalIP
@@ -87,7 +98,12 @@ $nic = $nic[0]
 $size = [long]1 -shl (32 - $nic.PrefixLength)
 $network = $pc - ($pc % $size)
 if ($remote -le $network -or $remote -ge ($network + $size - 1)) { exit 2 }
-if ($Program -notmatch '^[a-z]:\\[^*?\[\]\r\n]+\\python\.exe$' -or !(Test-Path -LiteralPath $Program -PathType Leaf)) { exit 2 }
+if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($nic.InterfaceAlias)) { exit 2 }
+if ($song) {
+    if ($SongPort -lt 1024 -or $SongPort -in @(4399,4400,8642,18000,18003,59420)) { exit 2 }
+    if ($Program -notmatch '^[a-z]:\\[^*?\[\]\r\n]+\\songloft-windows-amd64\.exe$') { exit 2 }
+} elseif ($Program -notmatch '^[a-z]:\\[^*?\[\]\r\n]+\\python\.exe$') { exit 2 }
+if (!(Test-Path -LiteralPath $Program -PathType Leaf)) { exit 2 }
 $profile = Get-NetFirewallProfile -Name Private -PolicyStore ActiveStore
 $connection = Get-NetConnectionProfile -InterfaceIndex $nic.InterfaceIndex -ErrorAction SilentlyContinue
 $private = ($connection.NetworkCategory -eq 'Private')
@@ -96,6 +112,28 @@ $low = Address-Text ($remote - 1)
 $high = Address-Text ($remote + 1)
 $others = @("1.0.0.0-$low", "$high-126.255.255.255", '128.0.0.0-223.255.255.255')
 if ($remote -gt 2147483647) { $others = @('1.0.0.0-126.255.255.255', "128.0.0.0-$low", "$high-223.255.255.255") }
+if ($song) {
+    # Older, independently administered allow rule. Never overwrite or remove it.
+    $old = Get-Rule 'OpenXiaoAI-Songloft-58091-SpeakerOnly'
+    if ($old -and $allow) { $collision = $true }
+    if ($Action -eq 'Check') {
+        if ($old -and !$allow) { $allow = $old }
+        $a = Check-Rule $allow $false ([bool]$old)
+        $ok = [bool]($policy -and !$collision -and !($a.Values -contains $false))
+        @{ok=$ok;policy=$policy;legacy=[bool]$old;collision=$collision;allow=$a;managed=[bool]($allow -and (Owned $allow))} | ConvertTo-Json -Compress
+        exit 0
+    }
+    if ($old -or (Get-Rule 'OpenXiaoAI-Songloft-58091-SpeakerOnly' 'PersistentStore')) { exit 3 }
+    if (!$policy) { exit 2 }
+    $listener = @(Get-NetTCPConnection -State Listen -LocalPort $SongPort)
+    $pids = @($listener | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($pids.Count -ne 1 -or (Get-Process -Id $pids[0]).Path -ne $Program) { exit 2 }
+    if (!($listener | Where-Object { $_.LocalAddress -in @('::','0.0.0.0',$LocalIP) })) { exit 2 }
+    Confirm-Change "Allow Songloft (including its web interface) on private adapter $($nic.InterfaceAlias)?`n$SpeakerIP -> $LocalIP TCP $SongPort`n$Program`nOnly this installation's Songloft rule will be replaced."
+    foreach ($item in $existing) { $item | Remove-NetFirewallRule }
+    New-NetFirewallRule -Name $allowId -DisplayName "$group - Speaker" -Group $group -Description $group -PolicyStore PersistentStore -Action Allow -Direction Inbound -Enabled True -Program $Program -Profile Private -Protocol TCP -LocalPort $SongPort -LocalAddress $LocalIP -RemoteAddress $SpeakerIP -InterfaceAlias $nic.InterfaceAlias -EdgeTraversalPolicy Block | Out-Null
+    exit 0
+}
 $oldAllow = Get-Rule "OpenXiaoAI-Bridge-$SpeakerIP"
 $oldGuard = Get-Rule 'OpenXiaoAI-Bridge-Other-IPv4'
 $legacy = [bool]($oldAllow -or $oldGuard)

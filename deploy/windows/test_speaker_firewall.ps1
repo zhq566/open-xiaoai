@@ -19,7 +19,10 @@ function Get-NetFirewallRule($PolicyStore,$Name,$ErrorAction) { if ($rules.Conta
 function Get-NetIPAddress($AddressFamily,$IPAddress,$AddressState) { [pscustomobject]@{InterfaceIndex=5; InterfaceAlias='Ethernet'; PrefixLength=24} }
 function Get-NetConnectionProfile($InterfaceIndex,$ErrorAction) { [pscustomobject]@{NetworkCategory='Private'} }
 function Get-NetFirewallProfile($Name,$PolicyStore) { [pscustomobject]@{Enabled='True'; DefaultInboundAction='Block'; AllowInboundRules='True'; AllowLocalFirewallRules='True'} }
-function Test-Path($LiteralPath,$PathType) { $LiteralPath -eq $programPath }
+$songPath = 'C:\Tools\Songloft\songloft-windows-amd64.exe'
+function Test-Path($LiteralPath,$PathType) { $LiteralPath -in @($programPath,$songPath) }
+function Get-NetTCPConnection($State,$LocalPort) { [pscustomobject]@{OwningProcess=42;LocalAddress='::'} }
+function Get-Process($Id) { [pscustomobject]@{Path=$listenerPath} }
 function New-FakeRule($Name,$Group,$Description,$Enabled,$Direction,$Protocol,$LocalPort,$Program,$PolicyStore,$DisplayName,$Action,$Profile,$RemoteAddress,$LocalAddress='Any',$InterfaceAlias='Any',$EdgeTraversalPolicy) {
     if ($rules.ContainsKey($Name)) { throw 'Already exists' }
     $operations.Add("create:$Action")
@@ -56,3 +59,34 @@ foreach ($subnet in @('10.1.1','172.16.10','192.168.1')) {
     Verify (($operations -join ',') -eq 'create:Block,create:Allow,remove:Allow,remove:Block,create:Block,create:Allow,remove:Allow,remove:Block') 'safe order'
 }
 Write-Output 'PASS simulated firewall lifecycle on 3 private networks'
+$songArgs = @{Owner=$ownerId;LocalIP='192.168.1.10';SpeakerIP='192.168.1.11';Program=$songPath;Target='Songloft';SongPort=58091}
+$songId = "OpenXiaoAI-$ownerId-Songloft"
+$listenerPath = $programPath
+try { & $helper @songArgs -Action Apply; throw 'Unexpected wrong-program allow' } catch { if ($_.Exception.Message -ne 'policy') { throw } }
+$listenerPath = $songPath
+foreach ($blocked in @(80,4399,4400,8642,18000,18003,59420)) {
+    $songArgs.SongPort = $blocked
+    try { & $helper @songArgs -Action Apply; throw 'Unexpected restricted port' } catch { if ($_.Exception.Message -ne 'policy') { throw } }
+}
+$songArgs.SongPort = 58091
+& $helper @params -Action Apply
+& $helper @songArgs -Action Apply
+$check = & $helper @songArgs -Action Check | ConvertFrom-Json
+Verify ($check.ok -and $check.managed -and !$check.legacy -and $rules.Count -eq 3) 'separate Songloft allow'
+Verify ($rules[$songId].Program -eq $songPath -and ($rules[$songId].LocalPort -join ',') -eq '58091') 'only Songloft program and port'
+$songArgs.SpeakerIP = '192.168.1.12'
+$check = & $helper @songArgs -Action Check | ConvertFrom-Json
+Verify (!$check.ok -and !$check.allow.scope) 'detect stale speaker'
+& $helper @songArgs -Action Apply
+Verify ($rules[$songId].RemoteAddress -eq '192.168.1.12') 'repair song rule'
+& $helper -Owner $ownerId -Target Songloft -Action Remove
+Verify ($rules.Count -eq 2 -and $rules.ContainsKey($managedId)) 'preserve bridge rules'
+$oldId = 'OpenXiaoAI-Songloft-58091-SpeakerOnly'
+New-FakeRule -Name $oldId -Program $songPath -LocalPort 58091 -LocalAddress $songArgs.LocalIP -RemoteAddress $songArgs.SpeakerIP -InterfaceAlias Ethernet -Profile Private -Protocol TCP -Direction Inbound -Enabled True -Action Allow -EdgeTraversalPolicy Block
+$check = & $helper @songArgs -Action Check | ConvertFrom-Json
+Verify ($check.ok -and $check.legacy -and !$check.managed) 'compatible hand-written rule'
+try { & $helper @songArgs -Action Apply; throw 'Unexpected hand-written rule takeover' } catch { if ($_.Exception.Message -ne 'collision') { throw } }
+& $helper -Owner $ownerId -Target Songloft -Action Remove
+& $helper -Owner $ownerId -Action Remove
+Verify ($rules.Count -eq 1 -and $rules.ContainsKey($oldId)) 'preserve hand-written rule'
+Write-Output 'PASS simulated Songloft lifecycle, isolated scope, reserved ports and legacy rules'

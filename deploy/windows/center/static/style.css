@@ -538,10 +538,10 @@ footer {
   margin: 6px 0;
   font-variant-numeric: tabular-nums;
 }
-#net-feedback:not(.bad), #net-result:not(.bad), #net-diagnostics .passed {
+#net-feedback:not(.bad), #net-result:not(.bad), #net-diagnostics .passed, #net-song-status:not(.bad) {
   color: var(--green);
 }
-#net-diagnostics {
+#net-diagnostics, #net-services {
   padding-left: 20px;
   line-height: 1.9;
   font-size: 14px;

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from pydantic import ValidationError
@@ -31,6 +32,67 @@ class SpeakerTests(unittest.TestCase):
         self.live = self.enterContext(patch.object(net, 'live', return_value=dict(lan=False, music=False, peer=None)))
         self.auth = self.enterContext(patch.object(net, 'elevate'))
         self.enterContext(patch.object(net, 'program', return_value='C:/Python/python.exe'))
+
+        self.listeners = self.enterContext(patch.object(net, 'listeners', return_value=[]))
+
+    def test_local_ports_detect_wildcard_and_ipv6(self):
+        rows = net.local_services([SimpleNamespace(laddr=SimpleNamespace(ip=ip, port=port))
+                                   for ip, port in [('127.0.0.1', 8642), ('::1', 18000), ('::', 18000),
+                                                    ('0.0.0.0', 18003)]])
+        self.assertEqual({r['port']: r['state'] for r in rows},
+                         {8642: 'local', 18000: 'external', 18003: 'external', 59420: 'stopped'})
+
+    def test_song_target_requires_local_instance_and_nonreserved_port(self):
+        cfg = self.cfg | dict(netease_speaker_cast=True)
+        with patch.object(net.local, 'instance_url') as url, patch.object(net.local, 'trusted_script') as script:
+            script.return_value = Path('D:/Songs/start.bat')
+            for value in ('https://remote.invalid', 'http://localhost:8642', 'http://localhost:4400',
+                          'http://localhost:59420', 'http://localhost:80'):
+                url.return_value = value
+                self.assertIsNone(net.song_target(cfg)[0])
+            url.return_value = 'http://localhost:58801'
+            self.assertIsNone(net.song_target(self.cfg)[0])
+            self.assertEqual(net.song_target(cfg)[0], (Path('D:/Songs') / net.local.EXE, 58801))
+
+    def setup_song(self):
+        self.file.write_text(json.dumps(self.cfg | dict(speaker_lan=True, speaker_ip=SPEAKER,
+                             speaker_base_url=f'http://{HOST}:4400', netease_speaker_cast=True)))
+        path = Path('D:/Songs') / net.local.EXE
+        self.enterContext(patch.object(net, 'song_target', return_value=((path, 58091), '')))
+        self.listeners.return_value = [SimpleNamespace(pid=42, laddr=SimpleNamespace(ip='::', port=58091))]
+        proc = self.enterContext(patch.object(net.psutil, 'Process')).return_value
+        proc.exe.return_value = str(path)
+        self.live.return_value.update(lan=True, music=True, peer=SPEAKER)
+        return self.enterContext(patch.object(net, 'read_report', return_value=dict(ok=False, policy=True)))
+
+    def test_song_only_repair_with_running_bridge(self):
+        read = self.setup_song()
+        read.side_effect = [dict(ok=False, policy=True), dict(ok=True)]
+        result = net.operate('song-apply', HOST, SPEAKER, True)
+        self.assertTrue(result['song']['rules']['ok'])
+        args = self.auth.call_args.args[0]
+        self.assertIn('Songloft', args)
+        self.assertIn('58091', args)
+        self.assertNotIn('-Music', args)
+        self.assertEqual(read.call_count, 2)
+        net.operate('song-remove', '', '', False)
+        self.assertEqual(self.auth.call_args.args[0][-2:], ['-Target', 'Songloft'])
+
+    def test_song_rejects_different_peer_foreign_or_local_only_listener_and_legacy(self):
+        read = self.setup_song()
+        with self.assertRaises(net.NetworkError):
+            net.operate('song-apply', HOST, '192.168.1.32', True)
+        for ip, pid in [('127.0.0.1', 42), ('0.0.0.0', None)]:
+            self.listeners.return_value = [SimpleNamespace(pid=pid, laddr=SimpleNamespace(ip=ip, port=58091))]
+            with self.assertRaises(net.NetworkError):
+                net.operate('song-apply', HOST, SPEAKER, True)
+        self.listeners.return_value = [SimpleNamespace(pid=42, laddr=SimpleNamespace(ip=HOST, port=58091))]
+        read.return_value = dict(ok=False, policy=True, legacy=True)
+        with self.assertRaises(net.NetworkError):
+            net.operate('song-apply', HOST, SPEAKER, True)
+        read.return_value = dict(ok=True, policy=True, legacy=True)
+        self.assertTrue(net.operate('song-apply', HOST, SPEAKER, True)['song']['rules']['ok'])
+        self.auth.assert_not_called()
 
     def test_reject_foreign_network_special_addresses_and_injection(self):
         for value in [HOST, '10.0.0.1', '192.168.1.0', '192.168.1.255', '192.168.2.1', '8.8.8.8',
