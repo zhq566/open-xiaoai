@@ -452,6 +452,12 @@ class NativeXiaomiTTS:
 
     async def _pause_music_if_needed(self):
         self._music_state_checked = True
+        # The music service holds an accepted cast across the whole dialog.
+        # A second owner could restart it after a panel or voice stop.
+        from xiaozhi.ref import get_music
+        player = getattr(get_music(), 'player', None)
+        if player and player.recent_cast:
+            return
         try:
             result = await self.speaker.run_shell(
                 "/usr/bin/mphelper mute_stat", timeout=2000

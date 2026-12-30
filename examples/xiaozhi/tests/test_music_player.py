@@ -277,6 +277,17 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.player.playing)
         self.assertEqual(len(self.speaker.started()), 3)
 
+    async def test_failed_home_stop_does_not_claim_success_or_forget_player(self):
+        self.player.playing = True
+        self.player.pid = 101
+        self.player.started_at = self.clock()
+        for failure in [SimpleNamespace(exit_code=1), TimeoutError()]:
+            with patch.object(self.player, 'run_shell', new=AsyncMock(side_effect=[failure])):
+                result = await self.player.command('停止播放')
+                self.assertIn('没有响应', result['say'])
+                self.assertTrue(self.player.playing)
+                self.assertEqual(self.player.pid, 101)
+
     async def test_ducking_turns_down_only_the_music(self):
         await self.player.command("播放梁静茹的勇气")
         await self.player.duck()
@@ -518,6 +529,14 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     self.assertEqual(speaker.volumes()[-1], 255)
                     self.assertFalse(music.player.ducked)
+
+    async def test_watchdog_cannot_restore_over_goodbye(self):
+        self.manager._set_step(Step.on_exit_words, new_session=True)
+        active = []
+        self.goodbye.side_effect = lambda _: active.append(self.manager.session_active())
+        await self.manager._EventManager__start_session(self.manager.session_id, Step.on_exit_words)
+        self.assertEqual(active, [True])
+        self.assertFalse(self.manager.session_active())
 
     async def test_answer_to_a_music_request_ends_the_conversation_quietly(self):
         self.manager._set_step(Step.on_wakeup, new_session=True)

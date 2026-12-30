@@ -150,13 +150,24 @@ def stop_music():
     cfg = m.settings()
     if not cfg['songloft'] or not proc or not m.owns_ports(proc, 'bridge', cfg):
         raise Problem('请先启动音乐桥接。')
-    with requests.Session() as session:
-        session.trust_env = False
-        response = session.post(m.MUSIC + '/music/control', json={'action': 'stop'},
-                                timeout=(1, 8), allow_redirects=False)
-    if response.status_code != 200 or response.json().get('handled') is not True:
-        raise Problem('停止播放未得到确认，请检查音箱连接。')
-    return {'message': '已发送停止音乐指令。'}
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(m.MUSIC + '/music/control', json={'action': 'stop_speaker'},
+                                    timeout=(1, 8), allow_redirects=False)
+        data = response.json() if response.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        data = None
+    messages = {
+        'home_stopped': '家庭播放器已停止。若仍有声音，请检查 Songloft 中的投放。',
+        'cast_stopped': '音箱已确认投放停止。',
+        'cast_paused': '音箱已暂停投放，不会在会话结束后自动恢复。结束整个歌单请用 Songloft。',
+    }
+    if isinstance(data, dict) and data.get('handled') is True:
+        message = messages.get(str(data.get('outcome')))
+        if message:
+            return {'message': message}
+    raise Problem('停止播放未得到确认，请检查音箱连接和 Songloft 播放状态。')
 
 
 def describe_song(data):

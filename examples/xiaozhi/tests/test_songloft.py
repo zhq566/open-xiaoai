@@ -267,6 +267,134 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.enable_live()
         return self.service.player
 
+    async def test_disconnect_during_state_read_cannot_control_replacement_speaker(self):
+        player = self.enable_cast()
+        commands = []
+
+        async def disconnect(script, timeout):
+            commands.append(script)
+            player.speaker_changed()
+            return SimpleNamespace(stdout='1', exit_code=0)
+
+        player.run_shell = disconnect
+        await player.command('播放日推', session='A')
+        await self.service.on_wake()
+        await self.service.on_session_end()
+        self.assertEqual(commands, ['/usr/bin/mphelper mute_stat'])
+        self.assertFalse(player.recent_cast)
+
+    def native_speaker(self, player, initial='1', *, supports_stop=True):
+        speaker = SimpleNamespace(state=initial, calls=[])
+
+        async def run(script, timeout):
+            action = script.removeprefix('/usr/bin/mphelper ')
+            speaker.calls.append(action)
+            if action == 'mute_stat':
+                return SimpleNamespace(stdout=speaker.state + '\n', exit_code=0)
+            if action == 'stop' and not supports_stop:
+                return SimpleNamespace(stdout='', exit_code=1)
+            speaker.state = {'play': '1', 'pause': '2', 'stop': '0'}[action]
+            return SimpleNamespace(stdout='{"code": 0}', exit_code=0)
+
+        player.run_shell = run
+        return speaker
+
+    async def test_cast_wake_pauses_once_and_restores_only_after_exit(self):
+        player = self.enable_cast()
+        speaker = self.native_speaker(player)
+        for phrase in ('播放日推', '播放帕莎女孩'):
+            with self.subTest(phrase=phrase):
+                speaker.calls.clear()
+                self.assertTrue((await player.command(phrase, session='A'))['accepted'])
+                await self.service.on_session_end()  # finishing the request is not a wake
+                self.assertFalse(speaker.calls)
+                await self.service.on_wake()
+                self.assertTrue(player.cast_paused)
+                self.assertFalse(player.playing or player.queue)
+                player.session_active = lambda: True
+                await self.service.on_listen()
+                await self.service.on_wake()
+                await self.service.on_session_end()
+                self.assertEqual(speaker.calls, ['mute_stat', 'pause', 'mute_stat'])
+                player.session_active = lambda: False
+                await self.service.on_session_end()
+                await self.service.on_session_end()
+                self.assertEqual(speaker.calls[3:], ['mute_stat', 'play', 'mute_stat'])
+                self.assertFalse(player.ducked or player.cast_paused)
+
+    async def test_cast_stop_local_panel_only_and_never_revives_paused_song(self):
+        player = self.enable_cast()
+        speaker = self.native_speaker(player)
+        await player.command('播放日推', session='A')
+        await self.service.on_wake()
+        url = self.settings.base_url + '/music/control'
+        body = dict(action='stop_speaker')
+        denied = await asyncio.to_thread(requests.post, url, json=body, headers={'Origin': 'https://example.invalid'})
+        self.assertEqual(denied.status_code, 403)
+        self.assertFalse((await asyncio.to_thread(self.service.control, 'stop'))['handled'])
+        self.assertNotIn('stop', speaker.calls)
+        result = await asyncio.to_thread(requests.post, url, json=body)
+        self.assertEqual(result.json(), dict(handled=True, outcome='cast_stopped'))
+        await self.service.on_session_end()
+        self.assertEqual(speaker.state, '0')
+        self.assertNotIn('play', speaker.calls)
+
+    async def test_cast_stop_fallback_and_voice_stop_cancel_resume(self):
+        player = self.enable_cast()
+        speaker = self.native_speaker(player, supports_stop=False)
+        await player.command('播放日推', session='A')
+        result = await asyncio.to_thread(self.service.control, 'stop_speaker')
+        self.assertEqual(result, dict(handled=True, outcome='cast_paused'))
+        self.assertEqual(speaker.state, '2')
+        for phrase in ('停止播放', '关机'):
+            speaker.state = '1'
+            await player.command('播放日推', session='A')
+            await self.service.on_wake()
+            reply = await player.command(phrase, session='A')
+            self.assertIn('暂停', reply['say'])
+            await self.service.on_session_end()
+            self.assertNotIn('play', speaker.calls)
+
+    async def test_cast_unconfirmed_idle_or_already_paused_never_resumes(self):
+        player = self.enable_cast()
+        speaker = self.native_speaker(player)
+        self.host.cast_result = dict(accepted=False)
+        await player.command('播放日推', session='A')
+        await self.service.on_wake()
+        await self.service.on_session_end()
+        self.assertFalse(speaker.calls)
+        self.host.cast_result = dict(accepted=True)
+        for state in ('0', '2', 'unknown'):
+            speaker.state = state
+            await player.command('播放日推', session='A')
+            await self.service.on_wake()
+            await self.service.on_session_end()
+        self.assertEqual(speaker.calls, ['mute_stat'] * 3)
+        result = await asyncio.to_thread(self.service.control, 'stop_speaker')
+        self.assertFalse(result['handled'])
+
+    async def test_cast_no_resume_on_change_disconnect_or_expiry(self):
+        player = self.enable_cast()
+        speaker = self.native_speaker(player)
+        for change in ('idle', 'disconnect', 'new_cast', 'expired'):
+            with self.subTest(change=change):
+                speaker.calls.clear()
+                speaker.state = '1'
+                await player.command('播放日推', session='A')
+                if change == 'expired':
+                    player.recent_cast.expires = player.clock() - 1
+                await self.service.on_wake()
+                if change == 'idle':
+                    speaker.state = '0'
+                elif change == 'disconnect':
+                    player.speaker_changed()
+                elif change == 'new_cast':
+                    await player.command('播放日推', session='A')
+                else:
+                    self.assertFalse(speaker.calls)
+                await self.service.on_session_end()
+                self.assertNotIn('play', speaker.calls)
+
     async def test_daily_requests_use_recommended_queue_not_song_search(self):
         from xiaozhi.services.music.intent import parse
         p = self.enable_cast()

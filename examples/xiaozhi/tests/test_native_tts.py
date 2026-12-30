@@ -76,6 +76,15 @@ class NativeXiaomiTTSTests(unittest.IsolatedAsyncioTestCase):
         values.update(overrides)
         return NativeTTSSettings(**values)
 
+    async def test_tts_does_not_take_over_music_service_cast(self):
+        from unittest.mock import patch
+        speaker = FakeSpeaker()
+        pipeline = NativeXiaomiTTS(speaker, self.settings())
+        with patch('xiaozhi.ref.get_music', return_value=SimpleNamespace(player=SimpleNamespace(recent_cast=object()))):
+            await pipeline._pause_music_if_needed()
+            await pipeline._restore_music_if_needed()
+        self.assertEqual(speaker.commands, [])
+
     async def test_generates_ahead_and_plays_in_order(self):
         speaker = FakeSpeaker()
         pipeline = NativeXiaomiTTS(speaker, self.settings())

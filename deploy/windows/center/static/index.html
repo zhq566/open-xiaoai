@@ -213,7 +213,7 @@
           <article>
             <h2>曲库连接</h2>
             <p>
-              搜索不会自动播放。开启投放后，可在唯一匹配的网易云单曲下点击「投放到 Songloft 音箱」。停止投放请用 Songloft；此处停止按钮只控制家庭曲库。
+              搜索不会自动播放。开启投放后，可在唯一匹配的网易云单曲下点击「投放到 Songloft 音箱」。停止按钮控制家庭音乐或本次桥接最近提交的投放。若音箱仅确认暂停，或桥接已重启，请到 Songloft 结束投放。
             </p>
             <button data-check="songloft">测试曲库连接</button>
             <p class="check-result" role="status"></p>
@@ -295,11 +295,11 @@
               <button type="button" data-check="songloft">验证已保存的令牌</button>
               <p class="check-result" role="status"></p>
               <label class="toggle">实时命中后投放到 Songloft 音箱<input name="netease_speaker_cast" type="checkbox" role="switch" /></label>
-              <p>需本地智能、启用 Songloft 和联网检索。语音点歌或手动投放同步单曲时，会联网核对歌名和歌手。请先确认智能音箱插件（MIoT）只管理目标音箱且没有分组。投放可能替换该音箱当前播放，停止投放请用 Songloft。</p>
+              <p>需本地智能、启用 Songloft 和联网检索。语音点歌或手动投放同步单曲时，会联网核对歌名和歌手。请确认智能音箱插件（MIoT）只管理当前桥接的这一台音箱且没有分组。投放可能替换原播放；唤醒时会尝试临时暂停该音箱的原生播放，对话结束后继续。</p>
               <button type="button" data-check="speaker">检查投放音箱</button>
               <p class="check-result" role="status"></p>
               <label>家庭音乐降音量 / dB（0–24）<input name="music_attenuation" type="number" min="0" max="24" required /></label>
-              <p>默认 10。数值越大音乐越轻，不影响系统音量。播放中唤醒后直接说“停止播放”或“关机”。</p>
+              <p>默认 10。仅调整家庭音乐平时的音量，数值越大越轻，不影响系统音量。唤醒后家庭音乐会额外降低音量，网易云投放则尝试临时暂停。</p>
               <details id="correction-options">
                 <summary>高级：点歌纠错词典</summary>
                 <label>误识别=正确歌名

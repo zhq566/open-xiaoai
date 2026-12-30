@@ -75,10 +75,20 @@ class CenterTests(unittest.TestCase):
               patch.object(monitor.requests, 'Session') as session):
             post = session.return_value.__enter__.return_value.post
             post.return_value.status_code = 200
-            post.return_value.json.return_value = {'handled': True, 'status': {'track': 'private'}}
+            post.return_value.json.return_value = {'handled': True, 'outcome': 'home_stopped', 'status': {'track': 'private'}}
             self.assertNotIn('private', str(monitor.stop_music()))
-            post.assert_called_once_with(m.MUSIC + '/music/control', json={'action': 'stop'},
+            post.assert_called_once_with(m.MUSIC + '/music/control', json={'action': 'stop_speaker'},
                                          timeout=(1, 8), allow_redirects=False)
+            for outcome, text in [('cast_paused', '暂停投放'), ('cast_stopped', '投放停止')]:
+                post.return_value.json.return_value = {'handled': True, 'outcome': outcome}
+                self.assertIn(text, monitor.stop_music()['message'])
+            for reply in ({'handled': True}, {'handled': False, 'outcome': 'cast_stopped'}, None):
+                post.return_value.json.return_value = reply
+                with self.assertRaises(options.Problem):
+                    monitor.stop_music()
+            post.side_effect = monitor.requests.Timeout()
+            with self.assertRaises(options.Problem):
+                monitor.stop_music()
 
     def test_blank_credentials_preserve_values_and_hidden_settings(self):
         self.cfg['hermes_exe'] = 'preserved.exe'

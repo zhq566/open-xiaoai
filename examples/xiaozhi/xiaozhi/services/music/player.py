@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import requests
 
 from xiaozhi.services.audio.health import HEALTH
+from xiaozhi.services.music.cast_playback import CastPlayback
 from xiaozhi.services.music.intent import Intent, clean, parse, voice_song
 
 SPEAKER_DIR = "/tmp/xq-music"
@@ -87,7 +88,13 @@ STOP = """
 cd /tmp/xq-music 2>/dev/null && [ -s pid ] && kill $(cat pid) 2>/dev/null
 killall xqmusic 2>/dev/null
 rm -f /tmp/xq-music/pid
-true
+i=0
+while pidof xqmusic >/dev/null; do
+  [ $i -lt 10 ] || exit 1
+  sleep 0.05
+  i=$((i+1))
+done
+exit 0
 """
 
 # Where the speaker reaches the bridge (the address its client connected to).
@@ -211,6 +218,8 @@ class MusicPlayer:
         self.position = 0.0
         self.ducked = False
         self._duck_until = 0.0
+        self._cast_playback = None
+        self._speaker_generation = 0
         self._token = 0
         self._failures = 0
         self._base_url = None
@@ -222,6 +231,22 @@ class MusicPlayer:
         self.announce = None  # Bound only by the local voice bridge, never by a panel request.
 
     # ---- state ----------------------------------------------------------
+
+    def speaker_changed(self):
+        # A new connection may lead to another device. Never resume across it.
+        self._speaker_generation += 1
+        if self._cast_playback:
+            self._cast_playback.connected = False
+        self._cast_playback = None
+
+    @property
+    def recent_cast(self):
+        cast = self._cast_playback
+        return cast if cast and (cast.paused_here or self.clock() < cast.expires) else None
+
+    @property
+    def cast_paused(self):
+        return bool(self._cast_playback and self._cast_playback.paused_here)
 
     @property
     def current(self):
@@ -343,7 +368,14 @@ class MusicPlayer:
                         return result('点歌已失效，请重新点歌。')
                 send = self.library.client.send_daily if daily else self.library.client.send_to_speaker
                 HEALTH.emit('music_cast_request', daily=daily)
+                generation = self._speaker_generation
                 accepted, message = await asyncio.to_thread(send, track)
+                if accepted and generation == self._speaker_generation:
+                    # A receipt only opens a bounded window to check the actual speaker.
+                    # A new cast also supersedes any previous automatic resume.
+                    duration = track.speaker_track.get('duration') or 300
+                    lifetime = 2 * 3600 if daily else min(3600, max(60, duration + 60))
+                    self._cast_playback = CastPlayback(self.run_shell, self.clock() + lifetime)
                 HEALTH.emit('music_cast_accepted' if accepted else 'music_cast_unconfirmed')
                 if accepted and not panel:
                     message = '' if announced else announcement
@@ -438,6 +470,11 @@ class MusicPlayer:
                     trace['query'] = intent.query
                 return self._ask(session, intent.query, f'是否播放“{intent.query}”？', intent)
         try:
+            if (recovery and session and self.recent_cast and not self.playing
+                    and (clean(text, names) == '关机' or (intent and intent.action == 'stop'))):
+                outcome = await self.stop(include_cast=True)
+                say = '投放已暂停。' if outcome == 'cast_paused' else '已停止播放。'
+                return dict(handled=True, say=say, end=True)
             if recovery and clean(text, names) == '关机':
                 if self.playing or await self._left_playing():
                     await self.stop()
@@ -657,21 +694,37 @@ class MusicPlayer:
             self._failures = 0
             await self._start(offset)
 
-    async def stop(self):
+    async def stop(self, *, include_cast=False):
         self.reset_turn()
         async with self._lock:
+            cast = self.recent_cast
+            if cast and not self.playing:
+                if not include_cast:
+                    raise MusicError('投放请在本机管理中心或 Songloft 停止。')
+                try:
+                    outcome = await asyncio.wait_for(cast.stop(), 6)
+                except asyncio.TimeoutError:
+                    HEALTH.emit('music_cast_stop_failed')
+                    raise MusicError('投放停止超时。') from None
+                if not outcome or self._cast_playback is not cast:
+                    raise MusicError('投放停止未确认，请检查音箱。')
+                self._cast_playback = None
+                return outcome
+            try:
+                result = await self.run_shell(STOP, 5000)
+            except Exception as error:
+                raise MusicError('家庭播放停止未确认。') from error
+            if result.exit_code != 0:
+                raise MusicError('家庭播放停止未确认。')
             self._token += 1
             self.stream_ticket = None
             if self.playing:
                 self.position = self.elapsed()
             self.playing = False
             self.pid = None
-            try:
-                await self.run_shell(STOP, 5000)
-            except Exception as error:
-                print(f"⚠️ 停止音乐失败: {error}")
             HEALTH.emit("music_stop", position=round(self.position, 1))
-            print("⏹️ 音乐已停止")
+            print("⏹️ 家庭音乐已停止")
+            return 'home_stopped'
 
     async def set_mode(self, mode, shuffle=random.shuffle):
         """repeat_one keeps the song; sequence and shuffle reorder what is still to come."""
@@ -744,6 +797,7 @@ class MusicPlayer:
             if self.settings.backend == "songloft":
                 raise MusicError("音箱未确认启动")
             raise MusicError(f"启动播放失败: {(result.stderr or result.stdout or '').strip()[:200]}")
+        self._cast_playback = None
         self.pid = int(match.group(1))
         self.playing = True
         self.started_at = self.clock()
@@ -835,6 +889,11 @@ class MusicPlayer:
                 if await self._set_levels([self._level(True)]) and first:
                     HEALTH.emit("music_duck")
 
+            elif self.ducked and hold and (cast := self.recent_cast):
+                # Only the bridge wake owns a temporary pause. Native XiaoAI
+                # recognition, follow-ups and the watchdog must not take it over.
+                await cast.pause_for_wake()
+
     async def unduck(self):
         async with self._lock:
             # A new session may have started while we waited for the player.
@@ -848,6 +907,13 @@ class MusicPlayer:
                     HEALTH.emit("music_unduck")
                 else:
                     self.ducked = True  # Retry the restore on the next idle check.
+
+            elif self.cast_paused:
+                cast = self._cast_playback
+                await cast.restore(lambda: self._cast_playback is cast and not self.ducked
+                                   and not self.session_active())
+                if self.cast_paused:
+                    self.ducked = True
 
     async def _set_levels(self, levels):
         script = " && sleep 0.05 && ".join(f"amixer -q cset name=xqmusicvol {v}" for v in levels)

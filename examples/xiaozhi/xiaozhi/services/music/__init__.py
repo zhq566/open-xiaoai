@@ -149,23 +149,28 @@ class MusicService:
         """stop, next, prev or resume, for Hermes' tool."""
         actions = {
             "stop": self.player.stop,
+            "stop_speaker": lambda: self.player.stop(include_cast=True),
             "next": lambda: self.player.skip(1),
             "prev": lambda: self.player.skip(-1),
             "resume": self.player.resume,
         }
         if action not in actions:
             return {"handled": False, "error": f"unknown action {action!r}"}
-        if action != "stop" and not self.player.queue:
+        if action not in ('stop', 'stop_speaker') and not self.player.queue:
             return {"handled": False, "error": "没有可以继续的歌单，先点歌"}
 
         async def run():
             try:
-                await actions[action]()
+                outcome = await actions[action]()
+                if action == 'stop_speaker':
+                    return {'handled': True, 'outcome': outcome}
                 return {"handled": True}
             except MusicError as error:
                 return {"handled": False, "error": str(error)}
 
         result = self._call(run())
+        if action == 'stop_speaker':
+            return result
         if result.get("handled") and self.end_after_reply:
             self.end_after_reply()
         return {**result, "status": self.player.status()}

@@ -33,6 +33,15 @@ HEALTH = {
     'music_cast_request': '正在向 Songloft 提交音箱投放',
     'music_cast_accepted': 'Songloft 已受理投放，未确认出声',
     'music_cast_unconfirmed': 'Songloft 未确认投放',
+    'music_cast_paused': '唤醒时已临时暂停投放',
+    'music_cast_pause_skipped': '音箱未确认正在播放，未暂停投放',
+    'music_cast_pause_failed': '音箱未确认临时暂停投放',
+    'music_cast_resumed': '对话结束，已恢复投放',
+    'music_cast_resume_skipped': '音箱状态变化或未知，未自动恢复投放',
+    'music_cast_resume_failed': '音箱未确认恢复投放',
+    'music_cast_stopped': '音箱已确认投放停止',
+    'music_cast_left_paused': '投放已暂停，已取消自动恢复',
+    'music_cast_stop_failed': '音箱未确认停止投放',
 }
 MODE = {'active': '等待唤醒', 'listening': '正在聆听', 'speaking': '正在播报',
         'paused': '唤醒检测暂停', 'reset': '重置唤醒检测'}

@@ -9,7 +9,7 @@ import open_xiaoai_server
 
 from config import APP_CONFIG
 from xiaozhi.event import EventManager
-from xiaozhi.ref import get_speaker, set_xiaoai
+from xiaozhi.ref import get_music, get_speaker, set_xiaoai
 from xiaozhi.services.audio.aec import SubbandEchoCanceller
 from xiaozhi.services.audio.stream import GlobalStream
 from xiaozhi.services.audio.health import HEALTH
@@ -120,6 +120,10 @@ class XiaoAI:
     def on_health_event(cls, event):
         record = json.loads(event)
         HEALTH.emit(record["event"], **record.get("fields", {}))
+        if record['event'] in ('connected', 'disconnected'):
+            music = get_music()
+            if music and not music.loop.is_closed():
+                music.loop.call_soon_threadsafe(music.player.speaker_changed)
 
     @classmethod
     def on_output_data(cls, data: bytes):

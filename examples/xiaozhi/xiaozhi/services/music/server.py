@@ -127,7 +127,10 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
             elif path == "/music/play":
                 result = self.service.play_query(body.get("query") if isinstance(body, dict) else None)
             elif path == "/music/control":
-                result = self.service.control(str(body.get("action") or ""))
+                action = str(body.get("action") or "")
+                if action == 'stop_speaker' and (not self._local_panel() or self.headers.get_content_type() != 'application/json'):
+                    return self._json({'error': 'local panel only'}, 403)
+                result = self.service.control(action)
             elif path == "/music/rescan":
                 result = self.service.rescan()
             else:

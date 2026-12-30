@@ -181,6 +181,7 @@ class __EventManager:
         self.session_future = None
         self.state_lock = threading.Lock()
         self._native_listen_until = 0.0
+        self._exit_prompt_session = None
         # After a barge-in: where the keyword (roughly) ended and where
         # listening starts.
         self.keyword_at = None
@@ -373,7 +374,8 @@ class __EventManager:
         """Keep music quiet for the bridge conversation or native capture."""
         if self.current_step == Step.on_interrupt:
             return time.monotonic() < self._native_listen_until
-        return self.current_step != Step.idle
+        # The state is already idle while the goodbye and its echo guard play.
+        return self.current_step != Step.idle or self._exit_prompt_session == self.session_id
 
     def _on_session_done(self, future):
         with self.state_lock:
@@ -419,7 +421,7 @@ class __EventManager:
         local = APP_CONFIG['wakeup'].get('local_gateway') is True
         player = guarded_player()
         followup = bool(player and player.awaiting() and trigger_step == Step.on_tts_end)
-        guarded = bool(player and (player.playing or followup))
+        guarded = bool(player and (player.playing or getattr(player, 'cast_paused', False) or followup))
         if guarded and trigger_step == Step.on_tts_end and not followup:
             exit_after_answer = True
             HEALTH.emit('music_listen_end')
@@ -595,6 +597,7 @@ class __EventManager:
         with self.state_lock:
             if session_id != self.session_id:
                 return
+            self._exit_prompt_session = session_id
             self.current_step = Step.idle
         kws = get_kws()
         kws.pause()
@@ -623,6 +626,9 @@ class __EventManager:
         finally:
             # resume only requests a reset; the inference thread owns the model.
             # Nested pauses keep an interrupted exit from unpausing a new wake.
+            with self.state_lock:
+                if self._exit_prompt_session == session_id:
+                    self._exit_prompt_session = None
             kws.resume(reason="session_exit")
             HEALTH.emit("session_exit_end", session_id=session_id, kws_paused=kws.paused)
             self._in_background(self._music("on_session_end"))
@@ -652,7 +658,7 @@ class __EventManager:
             except asyncio.TimeoutError:
                 pass
             player = guarded_player()
-            if player and player.playing:
+            if player and (player.playing or getattr(player, 'cast_paused', False)):
                 greeting = APP_CONFIG['wakeup'].get('music_greeting', True)
                 HEALTH.emit('music_wake', greeting=greeting)
                 # Only replay from the KWS hit for a one-breath command without a prompt.
