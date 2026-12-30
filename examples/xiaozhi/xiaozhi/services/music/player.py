@@ -158,6 +158,8 @@ class MusicSettings:
     voice_recovery: bool = False
     title_corrections: dict = field(default_factory=dict)
     suggest_title: object = None
+    rewrite_song: object = None
+    song_history: object = None
 
     @classmethod
     def from_config(cls, config):
@@ -181,6 +183,11 @@ def shell_results(run_shell):
 def softvol(db):
     """xqmusicvol's value for `db` below full volume."""
     return max(0, min(255, round(255 - max(0.0, db) / STEP_DB)))
+
+
+def match_details(found):
+    return dict(corrected=found.corrected_query, correction=found.correction, method=found.method,
+                artist=found.artist, title=found.title, source=found.source)
 
 
 class MusicPlayer:
@@ -296,24 +303,55 @@ class MusicPlayer:
         except (requests.RequestException, ValueError):
             return result('未能确认音箱投放结果，请在 Songloft 中查看。')
 
-    async def _recover(self, intent, session, previous, turn):
+    async def confirm_cast(self, query, track):
+        started, turn = self.clock(), self._turn
+        changed = dict(handled=True, say='投放曲目有变化，请重新点歌。', end=True)
+        current = await asyncio.to_thread(self.library.resolve, query)
+        if turn != self._turn or not self.library.speaker_cast:
+            return changed
+        # A panel preview can be a synced row; a voice confirmation already has a plugin ID.
+        if track.source == 'netease' and current.tracks != [track]:
+            return changed
+        current = await asyncio.to_thread(self.library.for_cast, current)
+        if current.kind == 'unavailable':
+            return {**self.notice(current), 'end': True}
+        if (current.kind != 'metadata' or current.source != 'netease_live' or current.method == 'artist'
+                or len(current.tracks) != 1 or turn != self._turn):
+            return changed
+        candidate = current.tracks[0]
+        if track.source == 'netease_live' and candidate.speaker_track != track.speaker_track:
+            return changed
+        return await self._cast(candidate, turn, started)
+
+    async def _recover(self, intent, session, previous, turn, trace=None, *, utterance=''):
+        if trace is not None:
+            trace.update(query=intent.query, result='检索未完成')
         started = self.clock()
         query = intent.query
         try:
-            found = await asyncio.wait_for(asyncio.to_thread(self.library.assisted, query, model=bool(session)), 10)
+            def lookup():
+                found = self.library.assisted(query, model=bool(session), utterance=utterance,
+                                              current=lambda: turn == self._turn)
+                return self.library.for_cast(found) if session and turn == self._turn else found
+
+            found = await asyncio.wait_for(asyncio.to_thread(lookup), 10)
         except asyncio.TimeoutError:
             return dict(handled=True, say='音乐检索超时，请稍后再试。', end=True)
         if turn != self._turn:
             return dict(handled=True, say='', end=True)
+        if trace is not None:
+            trace.update(match_details(found), kind=found.kind, result='未播放')
         if found.kind == 'track':
-            if found.correction in ('near', 'model') or previous:
+            if found.correction in ('near', 'model', 'rewrite') or previous:
                 target = found.corrected_query or query
                 return self._ask(session, target, f'是{found.tracks[0].label()}吗？请说确认播放或取消。', found.tracks[0])
-            return await self.play_found(found)
+            return await self.play_found(found, trace)
         if (session and found.kind == 'metadata' and found.source == 'netease_live'
                 and found.method != 'artist' and len(found.tracks) == 1 and self.library.speaker_cast):
             track = found.tracks[0]
-            if previous or found.correction in ('near', 'model') or found.method != 'exact':
+            if not track.speaker_track:
+                return await self._cast(track, turn, started)
+            if previous or found.correction in ('near', 'model', 'rewrite') or found.method != 'exact':
                 return self._ask(session, found.corrected_query or query,
                                  f'要把{track.label()}投放到 Songloft 音箱吗？请说确认播放或取消。', track)
             return await self._cast(track, turn, started)
@@ -327,9 +365,9 @@ class MusicPlayer:
             if previous:
                 return dict(handled=True, say='仍未找到，已结束本次点歌。', end=True)
             return self._ask(session, found.corrected_query or query, '没有匹配到歌曲，请补充歌手或歌名。')
-        return await self.play_found(found)
+        return await self.play_found(found, trace)
 
-    async def command(self, text, names=(), session=''):
+    async def command(self, text, names=(), session='', *, trace=None):
         """Follow-ups belong to one short-lived voice turn, never to a search or MCP call."""
         intent = parse(text, names)
         recovery = self.settings.backend == 'songloft' and self.settings.voice_recovery
@@ -337,11 +375,13 @@ class MusicPlayer:
         self.reset_turn()
         turn = self._turn
         if recovery and session and (not intent or intent.action == 'play'):
-            intent = voice_song(text, names) or intent
+            intent = voice_song(text, names, soundtracks=bool(self.settings.rewrite_song)) or intent
             if intent and intent.action == 'confirm_title':
                 if pending:
                     return dict(handled=True, say='请重新唤醒后说播放加歌名。', end=True)
                 # A clipped phrase isn't enough authority to search online or start playback.
+                if trace is not None:
+                    trace['query'] = intent.query
                 return self._ask(session, intent.query, f'要播放《{intent.query}》吗？请说确认播放或取消。', intent)
         try:
             if recovery and clean(text, names) == '关机':
@@ -354,22 +394,20 @@ class MusicPlayer:
                 _, _, old, track = pending
                 answer = clean(text, names)
                 if answer in ('取消', '算了', '不用了', '不是', '不对'):
+                    if trace is not None:
+                        trace.update(query=old, result='已取消')
                     return dict(handled=True, say='已取消。', end=True)
                 if track and answer in ('确认播放', '确认', '是的', '对', '没错'):
+                    if trace is not None:
+                        trace.update(query=old, result='未播放')
                     if isinstance(track, Intent) and track.action == 'confirm_title':
                         return await self._recover(Intent('play', query=old, explicit=True, music=True),
-                                                   session, False, turn)
+                                                   session, False, turn, trace)
                     if session and getattr(track, 'source', '') == 'netease_live' and self.library.speaker_cast:
-                        started = self.clock()
-                        current = await asyncio.to_thread(self.library.resolve, old)
-                        if (current.kind == 'metadata' and current.source == 'netease_live'
-                                and current.method != 'artist' and len(current.tracks) == 1 and track.speaker_track
-                                and current.tracks[0].speaker_track == track.speaker_track):
-                            return await self._cast(current.tracks[0], turn, started)
-                        return dict(handled=True, say='投放曲目有变化，请重新点歌。', end=True)
+                        return await self.confirm_cast(old, track)
                     current = self.library.find(old, shuffle=lambda _: None)
                     if current.kind == 'track' and current.tracks == [track] and not self.library.stale:
-                        return await self.play_found(current)
+                        return await self.play_found(current, trace)
                     return dict(handled=True, say='曲库有变化，请重新点歌。', end=True)
                 if track:
                     # No chain of confirmations from ambient speech.
@@ -381,12 +419,16 @@ class MusicPlayer:
             if not intent:
                 return NOT_HANDLED
             if recovery and intent.action == 'play' and intent.query and intent.explicit and self.library.ready:
-                return await self._recover(intent, session, pending is not None, turn)
+                # A bare follow-up is not permission to upload conversational text.
+                utterance = text if session and not pending and intent.mode != 'artist_only' else ''
+                return await self._recover(intent, session, pending is not None, turn, trace, utterance=utterance)
             result = await self._command(intent)
             if recovery and result.get('handled') and not result.get('say'):
                 return {**result, 'say': '已停止播放。' if intent.action == 'stop' else '好的。'}
             return result
         except MusicError as error:
+            if trace is not None:
+                trace['result'] = '家庭播放失败'
             print(f"❌ 音乐播放失败: {error}")
             HEALTH.emit("music_error", error=str(error)[:200])
             return self._reply("error")
@@ -488,12 +530,14 @@ class MusicPlayer:
             found = self.library.find(found.artist)
         return self._reply("library_has_artist", end=False, artist=found.artist, count=len(found.tracks))
 
-    async def play_found(self, found):
+    async def play_found(self, found, trace=None):
         if found.notice:
             return self.notice(found)
         if not found.tracks:
             return self._reply("not_found", end=False, query="")
         await self.play(found.tracks)
+        if trace is not None:
+            trace.update(match_details(found), result='已启动家庭播放')
         HEALTH.emit("music_request", kind=found.kind, artist=found.artist, title=found.title,
                     missing=found.missing_title, queue=len(found.tracks))
         if found.kind == "track":

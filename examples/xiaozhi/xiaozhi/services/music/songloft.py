@@ -159,7 +159,7 @@ def _live_track(index, row):
                           speaker_track=_speaker_track(row, names))
 
 
-def _metadata(found, source):
+def _metadata(found, source, speaker_cast):
     if found.kind == "none":
         return found
     found.source = source
@@ -167,7 +167,14 @@ def _metadata(found, source):
         label = found.tracks[0].label() if found.kind == "track" else found.artist + "的歌曲"
         where = "网易云实时搜索" if source == LIVE_SOURCE else "网易云已同步歌单"
         found.kind = "metadata"
-        found.notice = f"{where}找到了{label}，请使用授权播放器播放。"
+        if not speaker_cast:
+            found.notice = f'{where}找到了{label}。当前仅检索，未启用 Songloft 音箱投放。'
+        elif found.method == 'artist':
+            found.notice = '网易云找到了歌手，请说播放加完整歌名。'
+        elif source == LIVE_SOURCE and not found.tracks[0].speaker_track:
+            found.notice = '搜索结果缺少可投放的单曲标识。'
+        else:
+            found.notice = f'{where}找到了{label}。本次仅检索，请对音箱说播放加歌名。'
     return found
 
 
@@ -202,6 +209,7 @@ class SongloftLibrary(MusicLibrary):
         self.speaker_cast = self.live_search and settings.voice_recovery and settings.songloft_netease_cast is True
         self.corrections = dict(settings.title_corrections)
         self.suggest_title = settings.suggest_title
+        self.rewrite_song = settings.rewrite_song
         self._search_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="songloft") if self.live_search else None
         self._pending = {}
         self._scan_lock = threading.Lock()
@@ -289,7 +297,7 @@ class SongloftLibrary(MusicLibrary):
         if not self.netease:
             found.stages.append(_stage(found, 'netease', 'disabled'))
             return found
-        result = _metadata(online.lookup(key, shuffle), 'netease')
+        result = _metadata(online.lookup(key, shuffle), 'netease', self.speaker_cast)
         result.stages = found.stages + [_stage(result, 'netease')]
         return result
 
@@ -302,15 +310,49 @@ class SongloftLibrary(MusicLibrary):
         with self._lock:
             self._pending.pop(keyword, None)
 
-    def assisted(self, query, *, model=False):
-        """Keep local hits and blocking outcomes. Retry at most one validated spelling."""
-        from .correction import near, plain, rewrite, split, suggestions
+    def _rewritten(self, query, utterance, found, current):
+        """A model may nominate one search, never a playback target or a version change."""
+        from .catalogue_match import LIVE, version_info
+        from .correction import compatible_artist
+
+        if (not current() or LIVE.search(query) or version_info(query)[1] != 'plain'
+                or not re.fullmatch(r'[一-鿿a-zA-Z0-9]{2,64}', query)):
+            return found
+        proposal = self.rewrite_song(utterance)
+        if not proposal or not current():
+            return found
+        keyword, title, artist = (proposal[k] for k in ('keyword', 'title', 'artist'))
+        if (normalize(keyword) == normalize(query) or version_info(title)[1] != 'plain'
+                or LIVE.search(title) or normalize(keyword) != normalize(title + artist)):
+            return found
+        if not compatible_artist(query, title, artist, self):
+            return found
+        checked = self.resolve(keyword)
+        if not current():
+            return found
+        if checked.kind in ('ambiguous', 'unavailable', 'unsupported'):
+            return checked
+        if checked.kind not in ('track', 'metadata') or checked.method != 'exact' or len(checked.tracks) != 1:
+            return found
+        track = checked.tracks[0]
+        if (normalize(title) != normalize(track.title) or version_info(track.title)[1] != 'plain'
+                or (artist and normalize(artist) not in {normalize(a) for a in track.artists})):
+            return found
+        checked.correction, checked.corrected_query = 'rewrite', keyword
+        from xiaozhi.services.audio.health import HEALTH
+        HEALTH.emit('music_correction', method='rewrite')
+        return checked
+
+    def assisted(self, query, *, model=False, simulation=False, utterance='', current=lambda: True):
+        """Keep local hits and blocking outcomes. Retry at most one validated suggestion."""
+        from .correction import near, plain, rewrite, split, suggestions, syllables
         from xiaozhi.services.audio.health import HEALTH
 
         def corrected(result, method, target):
             result.correction, result.corrected_query = method, target
-            HEALTH.emit('music_correction', method=method)
-            print(f'🎵 歌名纠错: {query} → {target}')
+            if not simulation:
+                HEALTH.emit('music_correction', method=method)
+                print(f'🎵 歌名纠错: {query} → {target}')
             return result
 
         direct = self.find(query, shuffle=lambda _: None)
@@ -321,17 +363,22 @@ class SongloftLibrary(MusicLibrary):
             return corrected(self.resolve(target), 'dictionary', target)
         start = time.monotonic()
         found = self.resolve(query)
-        if found.kind != 'none' or found.notice or found.reason in ('artist', 'version'):
+        if found.kind != 'none' or found.notice:
             return found
+        reasons = {found.reason, *(s.get('reason') for s in found.stages)}
+        if 'version' in reasons:
+            return found
+        structured = model and not simulation and self.rewrite_song and utterance
         prefix, title = split(query)
-        if not plain(title) or len(query) > 48 or not re.fullmatch('[一-鿿a-zA-Z0-9]+', query) or any(
-                s.get('reason') in ('artist', 'version') for s in found.stages):
+        simple = (plain(title) and len(query) <= 48 and re.fullmatch('[一-鿿a-zA-Z0-9]+', query)
+                  and 'artist' not in reasons)
+        if not simple and not structured:
             return found
         with self._lock:
             home, online = self._home, self._online
         matched_index = home
-        options = suggestions(home, query)
-        if not options:
+        options = suggestions(home, query) if simple else set()
+        if simple and not options:
             matched_index = online
             options = suggestions(online, query)
         method = 'near'
@@ -342,9 +389,14 @@ class SongloftLibrary(MusicLibrary):
             return _trace(conflict)
         if options:
             target = options.pop()
-        elif model and self.suggest_title and time.monotonic() - start < 2:
+        elif not model or simulation or time.monotonic() - start >= 2 or not current():
+            return found
+        elif structured:
+            return self._rewritten(query, utterance, found, current)
+        elif self.suggest_title:
             proposal = self.suggest_title(title)
-            if not proposal or not plain(proposal) or not near(title, proposal):
+            if (not proposal or proposal == title or not plain(proposal) or len(proposal) != len(title)
+                    or not (syllables(title) == syllables(proposal) or near(title, proposal))):
                 return found
             target, method = prefix + proposal, 'model'
         else:
@@ -363,6 +415,21 @@ class SongloftLibrary(MusicLibrary):
             found.stages.append(_stage(found, LIVE_SOURCE, 'disabled' if not self.live_search else 'skipped'))
             return _trace(found)
 
+        return self._live_lookup(query, found, shuffle)
+
+    def for_cast(self, found):
+        """Only explicit cast requests can resolve a synced label to a fresh plugin ID."""
+        if not (self.speaker_cast and found.kind == 'metadata' and found.source == 'netease'
+                and found.method != 'artist' and len(found.tracks) == 1):
+            return found
+        track = found.tracks[0]
+        if not normalize(track.artist):
+            return Found('unavailable', notice='同步歌曲缺少歌手，无法核对投放曲目。')
+        result = self._live_lookup(f'{track.title} {track.artist}', found, random.shuffle, synced=track)
+        result.correction, result.corrected_query = found.correction, found.corrected_query
+        return result
+
+    def _live_lookup(self, query, found, shuffle, synced=None):
         def finish(result, outcome=None, returned=None):
             result.stages = found.stages + [_stage(result, LIVE_SOURCE, outcome, returned)]
             return _trace(result)
@@ -390,12 +457,19 @@ class SongloftLibrary(MusicLibrary):
             return finish(Found('unavailable', source=LIVE_SOURCE, notice='网易云实时搜索未获授权，请检查 Songloft 和插件授权。'), 'denied')
         except (requests.RequestException, ValueError, TimeoutError):
             return finish(Found('unavailable', source=LIVE_SOURCE, notice='网易云实时搜索暂时不可用，请稍后再试。'))
-        result = _metadata(index.lookup(_key(keyword), shuffle), LIVE_SOURCE)
-        if self.speaker_cast and result.kind == 'metadata':
-            if result.method == 'artist':
-                result.notice = '网易云找到了歌手，请说播放加完整歌名。'
-            else:
-                result.notice = f'网易云找到了《{result.title}》。仅检索，不投放。请直接说播放加歌名。'
+        if synced is None:
+            match = index.lookup(_key(keyword), shuffle)
+        else:
+            # Never use the Songloft catalogue ID or fall back to a different recording.
+            matches = [t for t in index.tracks if normalize(t.title) == normalize(synced.title)
+                       and set(map(normalize, t.artists)) == set(map(normalize, synced.artists))
+                       and (not synced.album or normalize(t.album) == normalize(synced.album))]
+            if not matches:
+                return finish(Found('unavailable', source=LIVE_SOURCE,
+                                    notice='已在同步歌单找到歌曲，但实时搜索未匹配到相同歌手和版本，未投放。'),
+                              returned=len(index.tracks))
+            match = index.select(matches, found.method, found.score)
+        result = _metadata(match, LIVE_SOURCE, self.speaker_cast)
         return finish(result, returned=len(index.tracks))
 
     def open_media(self, track, head, requested):

@@ -50,6 +50,27 @@ def split(query):
     return '', query
 
 
+def compatible_artist(query, title, artist, library):
+    """Keep named artists; allow phonetic correction of unknown names and transliteration."""
+    from .intent import SOUNDTRACK
+    prefix, _ = split(query)
+    if not prefix or SOUNDTRACK.search(query):
+        return True
+    named = normalize(prefix[:-1].removesuffix('唱'))
+    other = normalize(artist)
+    if named == other:
+        return True
+    if library.find(named, shuffle=lambda _: None).method == 'artist':
+        return False
+    # Some song titles themselves contain 的, without an artist qualifier.
+    if normalize(title) == normalize(query):
+        return True
+    if not named or not other:
+        return False
+    cross_language = bool(re.search('[a-z]', named)) != bool(re.search('[a-z]', other))
+    return cross_language or syllables(named) == syllables(other) or near(named, other)
+
+
 def rewrite(query, aliases):
     if SPECIAL.search(query) or version_info(query)[1] != 'plain':
         return query

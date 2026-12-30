@@ -87,10 +87,13 @@ def bridge():
         os.environ['SONGLOFT_TOKEN'] = value('SONGLOFT_TOKEN')
         from title_spelling import from_environment
         from music_options import DEFAULT_CORRECTIONS
+        from song_history import SongHistory
         music.update(voice_recovery=mode == 'local',
+                     song_history=SongHistory(RUN) if mode == 'local' else None,
                      music_db=settings.get('music_attenuation', 10), duck_db=45,
-                     title_corrections=settings.get('title_corrections', DEFAULT_CORRECTIONS),
-                     suggest_title=from_environment(settings))
+                     title_corrections=settings.get('title_corrections', DEFAULT_CORRECTIONS))
+        helper = 'rewrite_song' if settings.get('music_model_rewrite') is True else 'suggest_title'
+        music[helper] = from_environment(settings)
         music.update(backend='songloft', http_port=4400, base_url=settings['speaker_base_url'],
                      songloft_url=value('SONGLOFT_URL'), songloft_dav_plugin=value('SONGLOFT_DAV_PLUGIN'),
                      songloft_netease_metadata=settings['netease_metadata'] is True,

@@ -29,6 +29,54 @@ class DiagnosticTests(unittest.TestCase):
         with self.path.open('ab') as f:
             f.write(text.encode())
 
+    def test_recent_songs_opt_in_cap_clear_and_restart(self):
+        from song_history import SongHistory
+        from center.web import song_history
+        history = SongHistory(m.RUN)
+        self.assertIsNone(history.begin())
+        self.assertFalse(song_history('read')['enabled'])
+        self.assertFalse(history.path.exists())
+        self.assertTrue(song_history('enable')['enabled'])
+        generation = history.begin()
+        reply = dict(handled=True, accepted=True, say='private response', device='private')
+        for i in range(23):
+            history.record(generation, f'播放测试{i}', dict(query=f'测试{i}', title='晴空', method='exact',
+                           correction='dictionary', audio='private', device='private'), reply)
+        self.assertEqual(len(SongHistory(m.RUN).panel('read')['rows']), 20)
+        rows = song_history('read')['rows']
+        self.assertEqual([row['query'] for row in rows], [f'测试{i}' for i in range(22, 2, -1)])
+        self.assertIn('投放已提交', rows[0]['result'])
+        self.assertEqual(rows[0]['correction'], '纠错词典')
+        self.assertNotIn('private', str(rows))
+        self.assertNotIn(b'private', history.path.read_bytes())
+        self.assertEqual(song_history('clear'), {'enabled': True, 'rows': []})
+        history.record(generation, '播放过期', dict(query='过期'), reply)
+        self.assertFalse(song_history('read')['rows'])
+        generation = history.begin()
+        history.record(generation, '播放晴空', dict(query='晴空'), reply)
+        self.assertEqual(song_history('disable'), {'enabled': False, 'rows': []})
+        self.assertIsNone(history.begin())
+        song_history('enable')
+        history.record(generation, '播放过期', dict(query='过期'), reply)
+        self.assertFalse(song_history('read')['rows'])
+
+    def test_sensitive_songs_and_live_lease(self):
+        from song_history import SongHistory
+        history = SongHistory(m.RUN)
+        history.panel('enable')
+        for text in ['密码', '验证码', 'token', 'https://private', '123456', 'secret', '换行\\n记录']:
+            history.record(history.begin(), '播放' + text, dict(query='歌名'), dict(handled=True))
+        self.assertFalse(history.panel('read')['rows'])
+        with patch('builtins.print') as emit:
+            history.diagnostic('播放晴空', '晴空')
+            emit.assert_not_called()
+            ticket = self.view.start(60)['ticket']
+            history.diagnostic('播放晴空', '晴空')
+            self.assertIn('提取的检索词：晴空', d.conversation(emit.call_args.args[0]))
+            self.view.read(ticket, stop=True)
+            history.diagnostic('播放晴空', '晴空')
+            emit.assert_called_once()
+
     def test_timestamps_and_default_view(self):
         target = io.StringIO()
         out = TimedOutput(target)
@@ -132,6 +180,25 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIn('家庭曲库', result['stages'][0])
         self.assertEqual(result['base_title'], '山海')
         self.assertNotIn('private', str(result))
+
+    def test_panel_cast_uses_local_bridge_and_discards_private_fields(self):
+        cfg = dict(songloft=True, netease_speaker_cast=True, voice_mode='local', netease_live_search=True)
+        ticket = 'a' * 43
+        with (patch.object(m, 'settings', return_value=cfg), patch.object(m, 'owns_ports', return_value=True),
+              patch.object(monitor, 'request', return_value=dict(cast_ticket=ticket)),
+              patch.object(monitor.requests, 'Session') as factory):
+            self.assertEqual(monitor.search('测试')['cast_ticket'], ticket)
+            post = factory.return_value.__enter__.return_value.post
+            post.assert_not_called()
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = dict(accepted=True, speaker='private')
+            self.assertNotIn('private', str(monitor.cast_music(ticket)))
+            post.assert_called_once_with(m.MUSIC + '/music/cast', json={'ticket': ticket},
+                                         timeout=(1, 16), allow_redirects=False)
+            cfg['netease_speaker_cast'] = False
+            with self.assertRaises(monitor.Problem):
+                monitor.cast_music(ticket)
+            post.assert_called_once()
 
     def test_corrections_and_clip_warning(self):
         self.assertEqual(d.health_event(dict(event='music_correction', method='near', query='隐私')),

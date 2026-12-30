@@ -158,6 +158,200 @@ class CenterTests(unittest.TestCase):
             self.assertIn('未找到', options.check('model'))
             request.assert_called_once_with('http://localhost:11434/v1/models', '', timeout=8)
 
+    def test_rewrite_reuses_hermes_target_and_shared_limit(self):
+        import json
+        from title_spelling import from_environment
+        self.assertFalse(self.body['music_model_rewrite'])
+        base = 'https://model.example/v1'
+        fields = dict(model_provider='openai_compatible', model_base_url=base, model='tester',
+                      music_model_max_tokens=1024)
+        saved = options.save(options.Change(**(self.body | fields | dict(key='test-key', music_model_help=True,
+                                                                       music_model_rewrite=True))))
+        self.assertTrue(saved['music_model_rewrite'] and saved['pending'])
+        text = '请播放阿黛尔的哈喽'
+        form = options.RewriteCheck(**fields, utterance=text)
+        with patch.object(options.requests, 'Session') as factory:
+            session = factory.return_value.__enter__.return_value
+            post = session.post
+            response = post.return_value.__enter__.return_value
+            response.status_code = 200
+            song = dict(keyword='Adele Hello', title='Hello', artist='Adele')
+            choice = dict(finish_reason='stop', message=dict(content=json.dumps(song), reasoning_content='private'))
+            response.json.return_value = dict(choices=[choice], usage=dict(completion_tokens=37))
+            result = options.probe_spelling(form)
+            self.assertEqual(result['suggestion'], song | dict(keyword='Hello Adele'))
+            self.assertEqual(result['completion_tokens'], 37)
+            self.assertNotIn('private', str(result))
+            self.assertNotIn('test-key', str(result))
+            self.assertEqual(post.call_args.args[0], base + '/chat/completions')
+            self.assertEqual(post.call_args.kwargs['headers']['Authorization'], 'Bearer test-key')
+            payload = post.call_args.kwargs['json']
+            self.assertEqual(json.loads(payload['messages'][1]['content']), {'点歌原话': text})
+            self.assertIn('音译', payload['messages'][0]['content'])
+            self.assertEqual(payload['max_tokens'], 1024)
+            self.assertNotIn('tools', payload)
+            self.assertFalse(session.trust_env or post.call_args.kwargs['allow_redirects'])
+            with patch.dict(os.environ, XIAOAI_SPELL_BASE=base, XIAOAI_SPELL_KEY='test-key'):
+                rewrite = from_environment(m.settings())
+                self.assertNotIn('XIAOAI_SPELL_KEY', os.environ)
+                self.assertEqual(rewrite(text), result['suggestion'])
+                self.assertEqual(post.call_args.kwargs['json'], payload)
+                self.assertEqual(post.call_args.kwargs['timeout'], (1, 3))
+                self.assertFalse(rewrite('播放我的密码123456'))
+                self.assertEqual(post.call_count, 2)
+                choice['finish_reason'] = 'length'
+                self.assertFalse(rewrite(text))
+                report = options.probe_spelling(form)
+                self.assertEqual(report['status'], 'truncated')
+                self.assertNotIn('Hello', str(report))
+                post.side_effect = options.requests.Timeout('private')
+                self.assertFalse(rewrite(text))
+                self.assertEqual(options.probe_spelling(form)['status'], 'timeout')
+        changed = self.body | fields | dict(music_model_help=False, music_model_rewrite=True)
+        self.assertFalse(options.save(options.Change(**changed))['music_model_rewrite'])
+
+    def test_structured_rewrite_validates_single_bounded_result(self):
+        import json
+        from title_spelling import parse_rewrite
+        for value in ('播放我的密 码', '播放https://example.invalid', '播放验证码１２３４５', '播放歌曲\\n下一条'):
+            with self.assertRaises(ValidationError):
+                options.RewriteCheck(utterance=value, model_provider='deepseek', model='tester')
+        def parse(text, **extra):
+            return parse_rewrite(dict(message=dict(content=text, **extra)), 'test-key')
+        song = dict(keyword='晴空', title='晴空', artist='')
+        self.assertEqual(parse(json.dumps(song)), (song, 'ok'))
+        self.assertEqual(parse('{}'), (None, 'abstain'))
+        self.assertEqual(parse(json.dumps(song), tool_calls=[{}]), (None, 'format'))
+        for bad in ([], [song], {'title': '晴空'}, song | dict(title=['晴空']), song | dict(keyword='无关词'),
+                    song | dict(id=1), song | dict(artist='https://invalid'), song | dict(title='晴' * 61),
+                    song | dict(artist='test-key'), song | dict(artist='验证码'), song | dict(artist=123)):
+            self.assertIsNone(parse(json.dumps(bad))[0])
+        for raw in ('{"title":"a","title":"b","artist":"","keyword":"b"}', '解释：{}', '```json {} ```'):
+            self.assertIsNone(parse(raw)[0])
+
+    def test_spelling_token_limit_saved_draft_and_live(self):
+        from title_spelling import from_environment, spelling_payload
+        self.assertEqual(options.current({k: v for k, v in self.cfg.items() if k != 'music_model_max_tokens'}).music_model_max_tokens, 256)
+        self.assertEqual(spelling_payload('mock', '晴空')['max_tokens'], 256)
+        model = dict(model_provider='deepseek', model='tester', key='test-key')
+        for bad in (True, None, '1024', 63, 8193, 1024.5):
+            with self.assertRaises(ValidationError):
+                options.SpellingCheck(**model, music_model_max_tokens=bad)
+            with self.assertRaises(ValidationError):
+                options.Change(**(self.body | dict(music_model_max_tokens=bad)))
+        for limit in (64, 8192, 1024):
+            saved = options.save(options.Change(**(self.body | dict(music_model_max_tokens=limit, music_model_help=True))))
+            self.assertEqual(saved['music_model_max_tokens'], limit)
+        self.assertTrue(saved['pending'])
+        older = self.body.copy()
+        older.pop('music_model_max_tokens')
+        older['music_model_help'] = True
+        self.assertEqual(options.save(options.Change(**older))['music_model_max_tokens'], 1024)
+        with patch.object(options.requests, 'Session') as factory:
+            post = factory.return_value.__enter__.return_value.post
+            response = post.return_value.__enter__.return_value
+            response.status_code = 200
+            response.json.return_value = dict(choices=[dict(finish_reason='length', message=dict(content=''))],
+                                              usage=dict(completion_tokens=2030, private='private'))
+            probe = options.SpellingCheck(**model, music_model_max_tokens=2048)
+            result = options.probe_spelling(probe)
+            self.assertEqual(post.call_args.kwargs['json']['max_tokens'], 2048)
+            self.assertEqual(result['completion_tokens'], 2030)
+            self.assertIn('2048', result['message'])
+            self.assertNotIn('private', str(result))
+            self.assertEqual(m.settings()['music_model_max_tokens'], 1024)
+            with patch.dict(os.environ, XIAOAI_SPELL_BASE='https://model.example/v1', XIAOAI_SPELL_KEY='test-key'):
+                self.assertEqual(from_environment(m.settings())('青花池'), '')
+                self.assertEqual(post.call_args.kwargs['json']['max_tokens'], 1024)
+
+    def test_spelling_constraints_and_diagnostics(self):
+        from title_spelling import spelling_payload, from_environment
+        form = options.SpellingCheck(model_provider='openai_compatible', model_base_url='https://model.example/v1',
+                                     model='tester', key='test-key')
+        with patch.object(options.requests, 'Session') as factory:
+            session = factory.return_value.__enter__.return_value
+            post = session.post
+            response = post.return_value.__enter__.return_value
+            response.status_code = 200
+            def run(content, finish='stop', sample=form):
+                response.json.return_value = dict(choices=[dict(finish_reason=finish, message=dict(
+                    content=content, reasoning_content='private reasoning'))])
+                result = options.probe_spelling(sample)
+                self.assertNotIn('private', str(result))
+                self.assertIn('elapsed_ms', result)
+                return result
+            result = run('《青花瓷》。')
+            self.assertEqual((result['raw'], result['normalized'], result['status']), ('《青花瓷》。', '青花瓷', 'pass'))
+            payload = post.call_args.kwargs['json']
+            self.assertEqual(payload, spelling_payload('tester', '青花池'))
+            self.assertNotIn('青花瓷', str(payload))
+            self.assertIn('音译', payload['messages'][0]['content'])
+            self.assertFalse(session.trust_env or post.call_args.kwargs['allow_redirects'])
+            for raw, expected in [('青花池', 'mismatch'), ('正确答案是青花瓷', 'format'),
+                                  ('青花瓷、七里香', 'format'), ('', 'empty'), ('NONE', 'abstain'),
+                                  ('test-key', 'hidden'), ('<think>private</think>青花瓷', 'hidden')]:
+                self.assertEqual(run(raw)['status'], expected)
+            self.assertEqual(run('青花瓷', 'length')['status'], 'truncated')
+            self.assertEqual(run('NONE', sample=form.model_copy(update={'unchanged': True}))['status'], 'pass')
+            sample = form.model_copy(update=dict(heard='哈喽', context='Adele', candidates=['Hello Live', 'Hello'], expected='Hello'))
+            self.assertEqual(run('“hello”', sample=sample)['normalized'], 'Hello')
+            self.assertEqual(run('Hello Live', sample=sample)['status'], 'mismatch')
+            self.assertEqual(run('Halo', sample=sample)['status'], 'outside')
+            self.assertEqual(run('青花瓷', sample=form.model_copy(update={'expected': ''}))['status'], 'observe')
+            with patch.dict(os.environ, XIAOAI_SPELL_BASE='https://model.example/v1', XIAOAI_SPELL_KEY='test-key'):
+                suggest = from_environment(dict(model='tester', music_model_help=True))
+                run('《青花瓷》。')
+                self.assertEqual(suggest('青花池'), '青花瓷')
+                run('青花瓷', 'length')
+                self.assertEqual(suggest('青花池'), '')
+            response.status_code = 403
+            self.assertEqual(options.probe_spelling(form)['status'], 'http')
+            post.side_effect = options.requests.Timeout('private')
+            self.assertEqual(options.probe_spelling(form)['status'], 'timeout')
+
+    def test_custom_spelling_validation(self):
+        fields = dict(model_provider='deepseek', model='test', heard='青花池')
+        self.assertEqual(options.SpellingCheck(**fields).expected, '')
+        for changes in [dict(heard='密码'), dict(context='123456'), dict(candidates=['A'] * 6),
+                        dict(candidates=['青花瓷'], expected='青花池'), dict(expected='加长标题')]:
+            with self.assertRaises(ValidationError):
+                options.SpellingCheck(**(fields | changes))
+
+    def test_model_probes_are_fixed_no_tools_executed_no_response_echo(self):
+        form = options.ModelCheck(model_provider='openai_compatible', model_base_url='https://model.example/v1',
+                                  model='tester', key='test-key')
+        with patch.object(options.requests, 'Session') as factory:
+            session = factory.return_value.__enter__.return_value
+            post = session.post
+            response = post.return_value.__enter__.return_value
+            response.status_code = 200
+            for kind, message in [('chat', dict(content='收到')),
+                                  ('tool', dict(tool_calls=[dict(type='function', function=dict(
+                                      name='sample_color', arguments='{"color":"blue"}'))]))]:
+                response.json.return_value = dict(choices=[dict(message=message)])
+                self.assertIn('通过', options.probe_model(form, kind))
+                self.assertEqual(post.call_args.args, ('https://model.example/v1/chat/completions',))
+                params = post.call_args.kwargs
+                self.assertFalse(params['allow_redirects'] or session.trust_env)
+                self.assertEqual('tools' in params['json'], kind == 'tool')
+                self.assertNotIn('test-key', str(params['json']))
+            self.assertEqual(post.call_count, 2)
+            for invalid in ({}, {'choices': []}, {'choices': [{'message': {'content': 'private'}}]}):
+                response.json.return_value = invalid
+                with self.assertRaises(options.Problem) as problem:
+                    options.probe_model(form, 'tool')
+                self.assertNotIn('private', str(problem.exception))
+            response.status_code = 302
+            with self.assertRaisesRegex(options.Problem, '302'):
+                options.probe_model(form, 'chat')
+            post.side_effect = options.requests.Timeout('private')
+            with self.assertRaisesRegex(options.Problem, '超时'):
+                options.probe_model(form, 'chat')
+            post.reset_mock()
+            with self.assertRaisesRegex(options.Problem, '请填写'):
+                options.probe_model(options.ModelCheck(**form.model_dump(exclude={'key'})), 'chat')
+            post.assert_not_called()
+
     def test_check_unsaved_model_only_uses_form_without_writing(self):
         before = {p: p.read_bytes() for p in options.paths() if p.exists()}
         base = 'https://models.example.org/v1'

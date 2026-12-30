@@ -87,10 +87,15 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
         if url.path == "/music/status":
             return self._json(self.service.status(), head=head)
         if url.path == "/music/search":
-            return self._json(self.service.search(query.get("q", [""])[0]), head=head)
+            panel = not head and self._local_panel() and query.get('panel') == ['1']
+            return self._json(self.service.search(query.get("q", [""])[0], panel=panel), head=head)
         if url.path == "/music/artists":
             return self._json(self.service.artists(), head=head)
         self.send_error(404)
+
+    def _local_panel(self):
+        return (self.client_address[0] == '127.0.0.1' and 'Origin' not in self.headers
+                and self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}')
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -106,6 +111,19 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(session, str) or len(session) > 80:
                     session = ''
                 result = self.service.command(str(body.get('text') or ''), session)
+            elif path == '/music/simulate':
+                if not self._local_panel() or self.headers.get_content_type() != 'application/json':
+                    return self._json({'error': 'local panel only'}, 403)
+                text = body.get('text') if isinstance(body, dict) else None
+                if not isinstance(text, str) or not 1 <= len(text) <= 100 or not text.isprintable():
+                    return self._json({'error': 'invalid text'}, 400)
+                result = self.service.simulate(text)
+            elif path == '/music/cast':
+                if not self._local_panel() or self.headers.get_content_type() != 'application/json':
+                    return self._json({'error': 'local panel only'}, 403)
+                if not isinstance(body, dict) or set(body) != {'ticket'}:
+                    return self._json({'error': 'invalid selection'}, 400)
+                result = self.service.cast_preview(body['ticket'])
             elif path == "/music/play":
                 result = self.service.play_query(str(body.get("query") or ""))
             elif path == "/music/control":
@@ -115,7 +133,7 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
             else:
                 return self.send_error(404)
         except Exception as error:
-            print(f"❌ 音乐请求出错: {path} {body}")
+            print(f"❌ 音乐请求出错: {path}")
             traceback.print_exc()
             return self._json({"error": f"{type(error).__name__}: {error}"}, 500)
         self._json(result)

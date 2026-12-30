@@ -305,6 +305,113 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('授权播放器', preview['notice'])
         self.assertEqual(len(self.host.casts), 4)
 
+    async def test_history_is_only_for_handled_local_song_turns(self):
+        from unittest.mock import Mock
+        self.settings.song_history = history = Mock()
+        self.enable_cast()
+        for phrase in ('今天天气怎么样', '有没有远方这首歌', '暂停'):
+            await asyncio.to_thread(self.service.command, phrase, 'one')
+        await asyncio.to_thread(self.service.command, '播放怕伤女孩')
+        self.service.search('怕伤女孩')
+        history.record.assert_not_called()
+        await asyncio.to_thread(self.service.command, '播放怕伤女孩。', 'one')
+        history.record.assert_called_once()
+        _, original, trace, result = history.record.call_args.args
+        self.assertEqual(original, '播放怕伤女孩。')
+        self.assertEqual(trace['query'], '怕伤女孩')
+        self.assertEqual(trace['corrected'], '帕莎女孩')
+        self.assertEqual(trace['source'], 'netease_live')
+        self.assertTrue(result['accepted'])
+        self.assertNotIn('private', str(trace))
+        self.assertNotIn('query', result)
+
+    async def test_simulation_is_not_voice_playback_or_model_inference(self):
+        from unittest.mock import Mock
+        self.settings.song_history = history = Mock()
+        player = self.enable_cast()
+        player._ask('one', '旧歌', '请确认')
+        pending = player.pending
+        url = self.settings.base_url + '/music/simulate'
+        async def simulate(text, **headers):
+            return await asyncio.to_thread(requests.post, url, json={'text': text}, headers=headers, timeout=5)
+        with patch.object(self.lib, 'suggest_title') as model:
+            self.assertEqual((await simulate('播放晴空', Origin='http://example.invalid')).status_code, 403)
+            for phrase in ('停止播放', '天气怎么样', '确认播放'):
+                self.assertNotIn('query', (await simulate(phrase)).json())
+            self.assertFalse(self.host.queries)
+            info = (await simulate('播放网易云音乐的怕伤女孩。')).json()
+            self.assertEqual((info['query'], info['corrected'], info['correction']), ('怕伤女孩', '帕莎女孩', 'dictionary'))
+            self.assertEqual(info['artist'], '好烦')
+            self.assertNotIn('cast_ticket', info)
+            self.assertNotIn('private', str(info))
+            self.assertIn('家庭曲库', (await simulate('播放晴空')).json()['result'])
+            self.assertIn('多个', (await simulate('播放星河')).json()['result'])
+            self.assertEqual((await simulate('播放帕沙女孩')).json()['method'], 'phonetic')
+            await simulate('播放深夜火车')
+            model.assert_not_called()
+        history.record.assert_not_called()
+        self.assertEqual(player.pending, pending)
+        self.assertFalse(self.host.casts or self.scripts or player.queue)
+
+    async def test_synced_voice_cast_requires_fresh_matching_plugin_record(self):
+        player = self.enable_cast()
+        live = dict(id=801, title='远方', artist='林雪')
+        self.host.results['songs'] = [live]
+        self.assertEqual(self.service.search('远方')['source'], 'netease')
+        await asyncio.to_thread(self.service.play_query, '远方')
+        await player.command('播放远方')
+        self.assertFalse(self.host.queries or self.host.casts)
+        for row in (dict(live, artist='别人'), dict(live, title='远方 (Live)'), dict(live, id=None)):
+            self.host.results['songs'] = [row]
+            reply = await player.command('播放远方', session='one')
+            self.assertNotIn('授权播放器', reply['say'])
+            self.assertFalse(self.host.casts)
+        self.host.results['songs'] = [live, dict(live, id=802)]
+        self.assertTrue((await player.command('播放远方', session='one'))['followup'])
+        player.reset_turn()
+        self.host.results['songs'] = [live]
+        self.assertTrue((await player.command('播放林雪的远方', session='one'))['accepted'])
+        self.assertEqual(self.host.queries[-1]['keyword'], '远方 林雪')
+        self.assertEqual([c['id'] for c in self.host.casts], [801])
+        self.assertTrue((await player.command('播放远芳', session='one'))['followup'])
+        live['id'] = 802
+        self.assertIn('变化', (await player.command('确认播放', session='one'))['say'])
+        self.assertFalse(player.queue or self.scripts)
+        self.assertEqual(len(self.host.casts), 1)
+
+    async def test_panel_cast_is_local_single_use_and_revalidated(self):
+        self.enable_cast()
+        root = self.settings.base_url + '/music/'
+
+        async def preview(query='帕莎女孩', **headers):
+            return (await self.fetch(root + 'search?panel=1&q=' + query, **headers)).json()
+
+        async def submit(ticket, **headers):
+            return await asyncio.to_thread(requests.post, root + 'cast', json={'ticket': ticket},
+                                           headers=headers, timeout=5)
+
+        self.assertNotIn('cast_ticket', self.service.search('帕莎女孩'))
+        self.assertNotIn('cast_ticket', await preview('晴空'))
+        self.assertNotIn('cast_ticket', await preview(Origin='http://example.invalid'))
+        first = await preview()
+        self.assertNotIn('private', str(first))
+        self.assertFalse(self.host.casts)
+        with patch('xiaozhi.services.music.time.monotonic', return_value=0):
+            expired = self.service.search('远方', panel=True)['cast_ticket']
+        self.assertFalse((await submit(expired)).json()['accepted'])
+        ticket = (await preview())['cast_ticket']
+        self.assertEqual((await submit(ticket, Origin='http://example.invalid')).status_code, 403)
+        self.host.results['songs'][1]['id'] = 702
+        self.assertIn('变化', (await submit(ticket)).json()['say'])
+        self.assertFalse(self.host.casts)
+        ticket = (await preview())['cast_ticket']
+        self.assertTrue((await submit(ticket)).json()['accepted'])
+        self.assertFalse((await submit(ticket)).json()['accepted'])
+        self.host.results['songs'] = [dict(title='远方', artist='林雪', id=803)]
+        ticket = (await preview('远方'))['cast_ticket']
+        self.assertTrue((await submit(ticket)).json()['accepted'])
+        self.assertEqual([c['id'] for c in self.host.casts], [702, 803])
+
     async def test_cast_rejects_missing_offline_group_or_multiple_devices(self):
         p = self.enable_cast()
         device = self.host.devices[0]
@@ -601,6 +708,134 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         await p.command('取消', session='A')
         self.assertFalse(p.awaiting())
         self.assertFalse(self.scripts)
+
+    async def test_rewrite_artist_miss_needs_exact_identity_after_retry(self):
+        from unittest.mock import Mock
+        text = '播放王力哄的改变自己'
+        def suggest(original):
+            self.host.results['songs'] = [dict(title='改变自己', artist='王力宏', id=81)]
+            return dict(keyword='改变自己 王力宏', title='改变自己', artist='王力宏')
+        self.settings.rewrite_song = Mock(side_effect=suggest)
+        player = self.enable_cast()
+        self.host.results['songs'] = [dict(title='改变自己', artist='其他歌手', id=12)]
+        result = await player.command(text, session='A')
+        self.settings.rewrite_song.assert_called_once_with(text)
+        self.assertIn('王力宏的改变自己', result['say'])
+        self.assertTrue(result['followup'])
+        self.assertFalse(self.host.casts)
+        await player.command('取消', session='A')
+        self.assertFalse(player.awaiting())
+
+    async def test_rewrite_superseded_turn_does_not_search_or_confirm(self):
+        started, release = threading.Event(), threading.Event()
+        def rewrite(text):
+            started.set()
+            release.wait(3)
+            return dict(keyword='Hello Adele', title='Hello', artist='Adele')
+        self.settings.rewrite_song = rewrite
+        player = self.enable_cast()
+        job = asyncio.create_task(player.command('播放阿黛尔的哈喽', session='A'))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            await player.command('今天是什么天气', session='A')
+        finally:
+            release.set()
+        self.assertEqual((await job)['say'], '')
+        self.assertEqual([q['keyword'] for q in self.host.queries], ['阿黛尔的哈喽'])
+        self.assertFalse(player.awaiting() or self.host.casts or self.scripts)
+
+    async def test_structured_rewrite_transliteration_and_cast_confirmation(self):
+        from unittest.mock import Mock
+        text = '请播放阿黛尔的哈喽'
+        rewrite = Mock(return_value=dict(keyword='Hello Adele', title='Hello', artist='Adele'))
+        self.settings.rewrite_song = rewrite
+        player = self.enable_cast()
+        self.host.results['songs'] = [dict(title='Hello', artist='Adele', id=883)]
+        trace = {}
+        result = await player.command(text, session='A', trace=trace)
+        rewrite.assert_called_once_with(text)
+        self.assertTrue(result['followup'])
+        self.assertIn('Adele', result['say'])
+        self.assertEqual(trace['correction'], 'rewrite')
+        self.assertEqual(trace['corrected'], 'Hello Adele')
+        self.assertEqual([q['keyword'] for q in self.host.queries], ['阿黛尔的哈喽', 'Hello Adele'])
+        self.assertFalse(self.host.casts)
+        self.host.results['songs'][0]['id'] = 884
+        await player.command('确认播放', session='A')
+        self.assertFalse(self.host.casts)
+        await player.command(text, session='A')
+        self.assertTrue((await player.command('确认播放', session='A'))['accepted'])
+        self.assertEqual(rewrite.call_count, 2)
+        self.assertEqual([c['id'] for c in self.host.casts], [884])
+        self.assertFalse(self.scripts)
+
+    async def test_structured_soundtrack_home_only_needs_confirmation(self):
+        from unittest.mock import Mock
+        text = '播放电影星空之旅的主题曲'
+        rewrite = Mock(return_value=dict(keyword='晴空 林雪', title='晴空', artist='林雪'))
+        self.settings.voice_recovery = True
+        self.settings.rewrite_song = self.lib.rewrite_song = rewrite
+        player = self.service.player
+        self.assertFalse((await player.command('播放电影星空之旅', session='A'))['handled'])
+        self.assertFalse((await player.command('播放电影是什么主题曲', session='A'))['handled'])
+        self.service.simulate(text)
+        rewrite.assert_not_called()
+        result = await player.command(text, session='A')
+        rewrite.assert_called_once_with(text)
+        self.assertIn('林雪的晴空', result['say'])
+        self.assertTrue(result['followup'])
+        self.assertFalse(self.scripts or self.host.queries)
+        await player.command('取消', session='A')
+        self.assertFalse(player.awaiting())
+        self.assertFalse(self.scripts)
+
+    async def test_structured_rewrite_rechecks_artist_version_and_ambiguity(self):
+        from unittest.mock import Mock
+        rewrite = Mock(return_value=dict(keyword='青花瓷 周杰伦', title='青花瓷', artist='周杰伦'))
+        self.settings.rewrite_song = rewrite
+        player = self.enable_cast()
+        for rows in ([dict(title='青花瓷 (Live)', artist='周杰伦', id=10)],
+                     [dict(title='青花瓷', artist='其他人', id=11)],
+                     [dict(title='青花瓷', artist='周杰伦', id=i) for i in (12, 13)], []):
+            self.host.results['songs'] = rows
+            await player.command('播放青花池', session='A')
+            self.assertFalse(player.pending and player.pending[3])
+            await player.command('取消', session='A')
+        self.assertEqual(rewrite.call_count, 4)
+        self.host.results['songs'] = [dict(title='青花瓷', artist='周杰伦', id=12)]
+        await player.command('播放林雪的青花瓷', session='A')
+        self.assertFalse(player.pending and player.pending[3])
+        self.assertFalse(self.host.casts or self.scripts)
+
+    async def test_structured_rewrite_skips_nonvoice_conflicts_and_failures(self):
+        from unittest.mock import Mock
+        rewrite = Mock(return_value=None)
+        self.settings.rewrite_song = rewrite
+        player = self.enable_cast()
+        await player.command('播放陌生歌名')
+        self.service.search('陌生歌名')
+        self.service.simulate('播放陌生歌名')
+        for text in ('播放星河', '播放不存在的伴奏', '播放未知歌手的歌曲', '播放蓝色梦境现场版'):
+            await player.command(text, session='A')
+            player.reset_turn()
+        self.host.search_status = 503
+        await player.command('播放陌生歌名', session='A')
+        rewrite.assert_not_called()
+        self.assertFalse(self.host.casts or self.scripts)
+
+    async def test_model_homophone_is_searched_then_confirmed_never_cast_blindly(self):
+        player = self.enable_cast()
+        self.host.results['songs'] = []
+        def suggest(title):
+            self.host.results['songs'] = [dict(title='七里香', artist='测试', id=706)]
+            return '七里香'
+        with patch.object(self.lib, 'suggest_title', side_effect=suggest):
+            result = await player.command('播放七里乡', session='one')
+            self.assertTrue(result['followup'])
+            self.assertEqual([q['keyword'] for q in self.host.queries], ['七里乡', '七里香'])
+            self.assertFalse(self.host.casts)
+            self.assertTrue((await player.command('确认播放', session='one'))['accepted'])
+        self.assertEqual([c['id'] for c in self.host.casts], [706])
 
     async def test_model_guesses_must_be_near_and_rechecked(self):
         self.settings.voice_recovery = True

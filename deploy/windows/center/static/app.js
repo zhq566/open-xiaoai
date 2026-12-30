@@ -294,6 +294,8 @@ function show(page) {
   all('section').forEach((s) => (s.hidden = s.id !== page));
   all('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === page));
   if (page === 'logs') logs().catch((e) => notify(e.message, true));
+  if (page === 'music') historyAction('read');
+  else $('history-rows').replaceChildren();
   if (page === 'network' && !netBusy) speakerAction('read');
   window.scrollTo(0, 0);
 }
@@ -476,11 +478,120 @@ fields.voice_ws.oninput = fields.clear_voice_token.onchange = () => {
   fields.voice_token.value = '';
   voiceFields();
 };
+const spellCases = [
+  { label: '近音', heard: '青花池', expected: '青花瓷' },
+  { label: '同音', heard: '七里乡', expected: '七里香' },
+  { label: '少见歌名', heard: '怕伤女孩', expected: '帕莎女孩' },
+  { label: '多字误识别与版本', heard: '派摄女孩', candidates: ['帕莎女孩 Live', '帕莎女孩', '沙滩女孩'], expected: '帕莎女孩' },
+  { label: '正确歌名不误改', heard: '七里香', expected: '七里香', unchanged: true },
+  { label: '歌手纠错', focus: 'artist', heard: '王力红', context: '改变自己', expected: '王力宏' },
+  { label: '外语音译', heard: '哈喽', context: 'Adele', candidates: ['Halo', 'Hello', 'Hello Live'], expected: 'Hello' },
+  { label: '不确定时不猜', heard: '雾橙纸鲸', expected: '雾橙纸鲸', unchanged: true },
+];
+const caseSelect = $('spell-case');
+for (const sample of spellCases) caseSelect.add(new Option(`${sample.label} · ${sample.heard}`, caseSelect.length));
+caseSelect.add(new Option('自定义测试', 'custom'));
+function selectedSpellCase() {
+  if (caseSelect.value !== 'custom') return spellCases[Number(caseSelect.value)];
+  return {
+    label: '自定义', focus: $('spell-focus').value, heard: $('spell-heard').value.trim(),
+    context: $('spell-context').value.trim(), expected: $('spell-expected').value.trim(),
+    candidates: $('spell-candidates').value.split('\n').map((v) => v.trim()).filter(Boolean),
+  };
+}
+function spellDescription(sample) {
+  return [sample.focus === 'artist' ? '歌手' : '歌名', `输入：${sample.heard || '未填写'}`,
+    sample.context && `辅助：${sample.context}`, sample.candidates?.length && `候选：${sample.candidates.join('、')}`,
+    `预期：${sample.unchanged ? '保留原文或不猜' : sample.expected || '仅观察'}`].filter(Boolean).join(' · ');
+}
+function updateSample() {
+  $('spell-custom').hidden = caseSelect.value !== 'custom';
+  $('spell-preview').textContent = spellDescription(selectedSpellCase());
+}
+updateSample();
+$('settings-hermes').addEventListener('input', updateSample);
+let spellingRun = false, stopSpelling = false;
+$('spell-stop').onclick = () => {
+  stopSpelling = true;
+  $('spell-stop').disabled = true;
+};
+function tokenUsage(report, limit) {
+  return `输出用量：${report.completion_tokens ?? '未报告'} · 请求上限：${report.max_tokens ?? limit} Token · ${report.elapsed_ms} ms`;
+}
+async function testRewrite(button, body, revision) {
+  const limit = fields.music_model_max_tokens;
+  if (!limit.reportValidity()) return;
+  body.music_model_max_tokens = limit.valueAsNumber;
+  body.utterance = $('rewrite-text').value.trim();
+  if (!body.utterance) return notify('请输入点歌原话。', true);
+  if (!confirm(`向当前模型发送这条点歌原话，上限 ${limit.value} Token，可能联网计费。请勿输入敏感信息。确认测试？`)) return;
+  const result = $('rewrite-result');
+  button.disabled = true;
+  result.textContent = '正在改写…';
+  try {
+    const report = await api('check/model/rewrite', body);
+    if (revision !== modelRevision) return;
+    const data = report.suggestion;
+    result.replaceChildren(element('p', report.message, data || report.status === 'abstain' ? '' : 'bad'));
+    if (data) result.append(element('p', `搜索词：${data.keyword}`),
+      element('p', `歌名：${data.title} · 歌手：${data.artist || '未指定'}`));
+    result.append(element('p', tokenUsage(report, body.music_model_max_tokens)));
+  } catch (err) {
+    if (revision === modelRevision) result.replaceChildren(element('p', err.message, 'bad'));
+  } finally {
+    button.disabled = false;
+  }
+}
+async function testSpelling(body, suite, revision) {
+  if (spellingRun) return;
+  const samples = suite ? spellCases : [selectedSpellCase()];
+  const out = $('spell-results');
+  if (!samples[0].heard) return notify('请先输入识别文字。', true);
+  const limit = fields.music_model_max_tokens;
+  if (!limit.reportValidity()) return;
+  body.music_model_max_tokens = limit.valueAsNumber;
+  if (!confirm(`向当前模型服务发送 ${samples.length} 次纠错请求，每次上限 ${limit.value} Token，可能联网计费。请勿输入敏感信息。确认测试？`)) return;
+  spellingRun = true;
+  stopSpelling = false;
+  const buttons = all('[data-probe="spelling"]');
+  buttons.forEach((el) => (el.disabled = true));
+  $('spell-stop').hidden = !suite;
+  $('spell-stop').disabled = false;
+  const summary = element('b', '准备测试…');
+  out.replaceChildren(summary);
+  let done = 0, passed = 0, observed = 0;
+  try {
+    for (const { label, ...sample } of samples) {
+      if (stopSpelling || revision !== modelRevision) break;
+      summary.textContent = `正在测试 ${done + 1}/${samples.length} · ${label}`;
+      const card = element('div', '', 'song-record');
+      card.append(element('b', label), element('p', spellDescription(sample)));
+      const report = await api('check/model/spelling', { ...body, ...sample });
+      if (revision !== modelRevision) return;
+      done++;
+      if (report.status === 'pass') passed++;
+      if (report.status === 'observe') observed++;
+      const bad = !['pass', 'observe'].includes(report.status);
+      card.append(element('p', `模型原答：${report.raw || '（无可展示正文）'} · 规范化：${report.normalized || '—'}`),
+                  element('p', tokenUsage(report, body.music_model_max_tokens)),
+                  element('p', report.message, bad ? 'bad' : ''));
+      out.append(card);
+      if (['timeout', 'network', 'http', 'invalid', 'hidden'].includes(report.status)) break;
+    }
+    summary.textContent = `已测 ${done}/${samples.length} · 通过 ${passed} · 未通过 ${done - passed - observed} · 仅观察 ${observed}`;
+  } catch (err) {
+    if (revision === modelRevision) summary.textContent = `已停止：${err.message}`;
+  } finally {
+    spellingRun = false;
+    buttons.forEach((el) => (el.disabled = false));
+    $('spell-stop').hidden = true;
+  }
+}
 let modelRevision = 0;
 let keyCleared = false;
 function resetModelCheck() {
   modelRevision++;
-  $('settings-hermes').querySelector('.check-result').textContent = '';
+  all('#settings-hermes .check-result').forEach((el) => (el.textContent = ''));
 }
 function clearModelKey() {
   if (fields.key.value) keyCleared = true;
@@ -554,6 +665,8 @@ $('pick-script').onclick = async () => {
   }
 };
 function syncSongOptions() {
+  fields.music_model_rewrite.disabled = !fields.music_model_help.checked;
+  if (!fields.music_model_help.checked) fields.music_model_rewrite.checked = false;
   const cast = fields.netease_speaker_cast;
   cast.disabled = !fields.songloft.checked || !fields.netease_live_search.checked ||
     fields.voice_mode.value !== 'local' || fields.url.value.trim().replace(/\/+$/, '') !== config.url;
@@ -564,7 +677,7 @@ function syncSongOptions() {
   fields.songloft_recover.disabled = !linked.checked;
   if (!linked.checked) fields.songloft_recover.checked = false;
 }
-fields.songloft.onchange = fields.songloft_autostart.onchange = syncSongOptions;
+fields.music_model_help.onchange = fields.songloft.onchange = fields.songloft_autostart.onchange = syncSongOptions;
 function loadFields(values) {
   resetModelCheck();
   keyCleared = false;
@@ -645,7 +758,7 @@ $('options').onsubmit = async (event) => {
       delete body[k];
   }
   if (body.voice_mode !== 'local') {
-    for (const k of ['model_provider', 'model_base_url', 'model', 'output', 'asr_threads'])
+    for (const k of ['model_provider', 'model_base_url', 'model', 'music_model_max_tokens', 'output', 'asr_threads'])
       body[k] = config[k];
     delete body.key;
     if (
@@ -723,7 +836,7 @@ document.addEventListener('click', async (e) => {
     }
   }
   if (check) {
-    const result = b.nextElementSibling;
+    const result = b.dataset.probe === 'spelling' ? $('spell-results') : b.nextElementSibling;
     result.classList.remove('bad');
     if (
       check === 'voice' &&
@@ -755,10 +868,14 @@ document.addEventListener('click', async (e) => {
         return;
       }
     }
-    result.textContent = isModel ? '正在查询当前服务的模型列表…' : '正在验证已保存的配置…';
+    const probe = b.dataset.probe;
+    if (probe === 'rewrite') return testRewrite(b, body, revision);
+    if (probe === 'spelling') return testSpelling(body, b.dataset.suite === 'all', revision);
+    if (probe && !confirm(`向当前模型服务发送一次固定测试请求，可能产生费用。确认${b.textContent}？`)) return;
+    result.textContent = probe ? '正在测试…' : isModel ? '正在查询当前服务的模型列表…' : '正在验证已保存的配置…';
     b.disabled = true;
     try {
-      const reply = await api(isModel ? 'check/model/current' : 'check/' + check, body);
+      const reply = await api(isModel ? 'check/model/' + (probe || 'current') : 'check/' + check, body);
       if (!isModel || revision === modelRevision) result.textContent = reply.message;
     } catch (err) {
       if (isModel && revision !== modelRevision) return;
@@ -777,6 +894,84 @@ $('stop-music').onclick = async () => {
     await poll();
   } catch (err) {
     $('stop-result').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+function draftCorrection(row) {
+  const source = row.query;
+  const target = prompt(`识别出的检索词：${source}。请输入正确检索词，原词有歌手时请保留歌手。`, row.corrected || '');
+  if (!target?.trim()) return;
+  const normalized = (s) => s.toLowerCase().replace(/ +/g, '');
+  const a = normalized(source), b = normalized(target.trim());
+  if (a === b || ![a, b].every((s) => /^[一-鿿a-z0-9]{2,32}$/.test(s)))
+    return notify('请输入不同的检索词，每项 2–32 个中英文字或数字。', true);
+  const input = fields.title_corrections;
+  const lines = input.value.split('\n').filter((s) => s.trim());
+  const index = lines.findIndex((s) => normalized(s.split(/[=＝]/)[0]) === a);
+  if (index < 0 && lines.length >= 40) return notify('词典已满，请先清理。', true);
+  if (!confirm(`${index >= 0 ? '替换' : '加入'}纠错草稿：${a} → ${b}？\n核对后点击“保存配置”才会写入词典。`)) return;
+  lines[index < 0 ? lines.length : index] = `${a}=${b}`;
+  input.value = lines.join('\n');
+  show('settings');
+  $('correction-options').open = true;
+  input.focus();
+  input.scrollTop = input.scrollHeight;
+  $('correction-options').scrollIntoView({ block: 'center' });
+  notify('已填入草稿，请核对后保存配置并全部重启。');
+}
+function songRow(row, simulation = false) {
+  const card = element('div', '', 'song-record');
+  card.append(element('b', (simulation ? '模拟原文：' : '识别原文：') + row.text));
+  if (row.query) card.append(element('p', `提取的检索词：${row.query}`));
+  if (row.corrected) card.append(element('p', `${row.correction || '纠错'}：${row.corrected}`));
+  const match = [row.source, row.method, row.artist, row.title].filter(Boolean).join(' · ');
+  if (match) card.append(element('p', '匹配：' + match));
+  for (const stage of row.stages || []) card.append(element('div', stage));
+  card.append(element('p', '结果：' + row.result));
+  if (row.query && /^[一-鿿a-zA-Z0-9]{2,32}$/.test(row.query)) {
+    const edit = element('button', '纠正歌名');
+    edit.type = 'button';
+    edit.onclick = () => draftCorrection(row);
+    card.append(edit);
+  }
+  return card;
+}
+let historyEnabled = false, historyBusy = false;
+async function historyAction(action) {
+  if (historyBusy || !nonce) return;
+  if (action === 'enable' && !confirm('请确保在场人员知情。确认在本机保存今后最近 20 条点歌文字和处理结果？')) return;
+  if (['disable', 'clear'].includes(action) && !confirm('清空所有点歌记录？此操作不可撤销。')) return;
+  historyBusy = true;
+  const toggle = $('history-toggle'), clear = $('history-clear'), rows = $('history-rows');
+  toggle.disabled = clear.disabled = $('history-read').disabled = true;
+  rows.replaceChildren();
+  try {
+    const data = await api('music/history/' + action, {});
+    historyEnabled = data.enabled;
+    toggle.textContent = historyEnabled ? '关闭并清空' : '开启本机记录';
+    toggle.disabled = false;
+    clear.disabled = !historyEnabled;
+    $('history-status').textContent = historyEnabled ? `已开启 · ${data.rows.length}/20 条，最新在前` : '记录已关闭';
+    if (tab === 'music') for (const row of data.rows) rows.append(songRow(row));
+  } catch (err) {
+    $('history-status').textContent = err.message + ' 请刷新记录。';
+  } finally {
+    historyBusy = $('history-read').disabled = false;
+  }
+}
+$('history-toggle').onclick = () => historyAction(historyEnabled ? 'disable' : 'enable');
+$('history-clear').onclick = () => historyAction('clear');
+$('history-read').onclick = () => historyAction('read');
+$('simulate').onsubmit = async (e) => {
+  e.preventDefault();
+  const button = $('simulate').querySelector('button'), out = $('simulation');
+  button.disabled = true;
+  out.textContent = '正在模拟检索…';
+  try {
+    out.replaceChildren(songRow(await api('music/simulate', { query: $('utterance').value }), true));
+  } catch (err) {
+    out.textContent = err.message;
   } finally {
     button.disabled = false;
   }
@@ -821,6 +1016,26 @@ $('search').onsubmit = async (e) => {
     if (data.notice) out.append(element('p', data.notice));
     for (const track of data.tracks)
       out.append(element('div', [track.title, track.artist, track.album].filter(Boolean).join(' · ')));
+    if (data.cast_ticket && data.tracks.length === 1) {
+      const cast = element('button', '投放到 Songloft 音箱');
+      cast.type = 'button';
+      const status = element('p', '请在 60 秒内确认投放。');
+      status.setAttribute('role', 'status');
+      cast.onclick = async () => {
+        const { title, artist } = data.tracks[0];
+        if (!confirm(`将 ${artist}《${title}》投放到 Songloft 受管音箱？可能替换音箱当前播放。`)) return;
+        cast.disabled = button.disabled = true;
+        status.textContent = '正在核对歌曲和音箱…';
+        try {
+          status.textContent = (await api('music/cast', { ticket: data.cast_ticket })).message;
+        } catch (err) {
+          status.textContent = err.message;
+        } finally {
+          button.disabled = false;
+        }
+      };
+      out.append(cast, status);
+    }
   } catch (err) {
     out.textContent = err.message;
   } finally {

@@ -88,7 +88,8 @@ header {
 .save,
 footer,
 nav,
-#search {
+#search,
+#simulate {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -401,7 +402,27 @@ input:checked:before {
   bottom: 0;
   background: #f3f6f5f5;
 }
-#search input {
+#settings-hermes .buttons,
+#music .buttons {
+  flex-wrap: wrap;
+}
+.song-record {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.song-record b,
+summary {
+  color: var(--green);
+}
+summary {
+  cursor: pointer;
+  padding: 8px 0;
+  font-weight: 550;
+}
+#search input,
+#simulate input {
   min-width: 0;
   flex: 1;
 }

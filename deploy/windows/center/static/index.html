@@ -167,6 +167,26 @@
           <button type="button" id="stop-music">停止音箱音乐</button>
           <p id="stop-result" role="status"></p>
         </article>
+        <article>
+          <h2>文字模拟点歌</h2>
+          <p>把听错的句子当作识别原文，检查歌名提取和匹配。不播放、不写入点歌记录、不调用对话模型。已开启联网检索时，歌名可能发给网易云插件。</p>
+          <form id="simulate">
+            <input id="utterance" required maxlength="100" autocomplete="off" placeholder="例如：播放怕伤女孩" aria-label="模拟识别原文" />
+            <button>模拟点歌</button>
+          </form>
+          <div id="simulation" aria-live="polite"></div>
+        </article>
+        <article>
+          <h2>最近点歌 · 仅本机</h2>
+          <p>默认关闭。开启后仅保留最近 20 条本地语音点歌文字和处理结果，重启后保留，不存音频。关闭会清空。清空不影响原有服务日志或已保存词典。</p>
+          <div class="buttons">
+            <button type="button" id="history-toggle" disabled>读取中…</button>
+            <button type="button" id="history-read">刷新记录</button>
+            <button type="button" id="history-clear" class="warn" disabled>清空记录</button>
+          </div>
+          <p id="history-status" role="status"></p>
+          <div id="history-rows"></div>
+        </article>
         <div class="split">
           <article>
             <h2>电脑本地试听</h2>
@@ -179,7 +199,7 @@
           <article>
             <h2>曲库连接</h2>
             <p>
-              搜索预览不会播放或投放。可在配置管理中检查 Songloft 的受管音箱；此处停止按钮只控制家庭曲库播放。
+              搜索不会自动播放。开启投放后，可在唯一匹配的网易云单曲下点击「投放到 Songloft 音箱」。停止投放请用 Songloft；此处停止按钮只控制家庭曲库。
             </p>
             <button data-check="songloft">测试曲库连接</button>
             <p class="check-result" role="status"></p>
@@ -261,17 +281,22 @@
               <button type="button" data-check="songloft">验证已保存的令牌</button>
               <p class="check-result" role="status"></p>
               <label class="toggle">实时命中后投放到 Songloft 音箱<input name="netease_speaker_cast" type="checkbox" role="switch" /></label>
-              <p>需本地智能、启用 Songloft 和联网检索。请先确认智能音箱插件（MIoT）只管理目标音箱且没有分组。投放可能替换该音箱当前播放，停止投放请用 Songloft。</p>
+              <p>需本地智能、启用 Songloft 和联网检索。语音点歌或手动投放同步单曲时，会联网核对歌名和歌手。请先确认智能音箱插件（MIoT）只管理目标音箱且没有分组。投放可能替换该音箱当前播放，停止投放请用 Songloft。</p>
               <button type="button" data-check="speaker">检查投放音箱</button>
               <p class="check-result" role="status"></p>
               <label>家庭音乐降音量 / dB（0–24）<input name="music_attenuation" type="number" min="0" max="24" required /></label>
               <p>默认 10。数值越大音乐越轻，不影响系统音量。播放中唤醒后直接说“停止播放”或“关机”。</p>
-              <label>本地点歌纠错词典（误识别=正确歌名）
-                <textarea name="title_corrections" rows="4" placeholder="每行一组，可清空"></textarea>
-              </label>
-              <p>最多 40 组。近音建议需要确认播放；补充歌名可说“歌名是…”，补充歌手可说“歌手是…”。</p>
+              <details id="correction-options">
+                <summary>高级：点歌纠错词典</summary>
+                <label>误识别=正确歌名
+                  <textarea name="title_corrections" rows="4" placeholder="每行一组，可清空"></textarea>
+                </label>
+                <p>最多 40 组。在「音乐测试」中可从点歌记录或模拟结果填入。已有家庭或同步匹配优先。保存配置后全部重启生效。</p>
+              </details>
               <label class="toggle">允许模型辅助纠错<input name="music_model_help" type="checkbox" role="switch" /></label>
-              <p>仅本地智能模式。开启后桥接会使用所配置模型的凭据，将未命中的中文歌名交给该模型纠错，可能联网计费。不会发送音频或歌单。</p>
+              <p>仅本地智能模式。复用 Hermes 的模型和密钥，默认只发送未命中的短中文歌名，可能联网计费。</p>
+              <label class="toggle">结构化搜索改写（发送点歌原话）<input name="music_model_rewrite" type="checkbox" role="switch" /></label>
+              <p>需先开启模型辅助纠错。未命中时改为发送本次点歌原话，尝试识别外语音译、歌手及影视主题曲。不发送音频、历史或歌单。改写后重新检索，找到单曲也需确认才播放。</p>
             </article>
             <article id="settings-bridge" tabindex="-1">
               <h2>Open-XiaoAI Bridge · 唤醒与对话</h2>
@@ -350,6 +375,41 @@
               <p>请先确认服务地址可信。验证只向当前服务查询模型列表，不发起对话，也不保存。保存后请在概览中「全部重启」。</p>
               <button type="button" data-check="model">验证当前模型连接</button>
               <p class="check-result" role="status"></p>
+              <label>点歌纠错输出上限（Token）
+                <input type="number" name="music_model_max_tokens" min="64" max="8192" step="1" required value="256" />
+              </label>
+              <p>默认 256。截断时先试 1024，再试 2048。点歌纠错与结构化改写共用，测试用当前值；保存并全部重启后用于语音点歌。上限提高可能增加费用和等待时间，不延长语音超时。</p>
+              <details>
+                <summary>模型能力测试（可能联网计费）</summary>
+                <p>使用当前表单，不发送历史记录、不执行工具、不调整设备。结果仅代表所测示例。</p>
+                <button type="button" data-check="model" data-probe="chat">测试对话</button>
+                <p class="check-result" role="status"></p>
+                <button type="button" data-check="model" data-probe="tool">测试模拟工具调用</button>
+                <p class="check-result" role="status"></p>
+                <h3>结构化搜索改写测试</h3>
+                <label>点歌原话<input id="rewrite-text" value="播放电影泰坦尼克号的主题曲" maxlength="100" /></label>
+                <p>可尝试「播放阿黛尔的哈喽」。仅测试模型能否给出搜索词、歌名和歌手，不查曲库、不播放、不改变语音开关。</p>
+                <button type="button" data-check="model" data-probe="rewrite">测试结构化改写</button>
+                <div class="check-result" role="status" id="rewrite-result"></div>
+                <h3>点歌纠错测试（单字段）</h3>
+                <p>按读音、声调、口音和音译核对。无候选时只接受等字数中文；有候选时允许跨语言音译，但不能改版本或选列表外的内容。测试不会播放或写入词典。</p>
+                <label>测试场景<select id="spell-case"></select></label>
+                <div id="spell-custom" hidden>
+                  <label>纠正对象<select id="spell-focus"><option value="title">歌名</option><option value="artist">歌手</option></select></label>
+                  <label>识别文字<input id="spell-heard" autocomplete="off" maxlength="32" placeholder="例如：青花池" /></label>
+                  <label>辅助信息（选填：纠正歌名填歌手，纠正歌手填歌名）<input id="spell-context" autocomplete="off" maxlength="48" /></label>
+                  <label>候选（选填，每行一个，最多 5 个）<textarea id="spell-candidates" rows="3" autocomplete="off"></textarea></label>
+                  <label>预期（仅在本机判分，留空仅观察）<input id="spell-expected" autocomplete="off" maxlength="48" /></label>
+                </div>
+                <p id="spell-preview"></p>
+                <p>单字段测试只发送识别文字、纠正对象和可选辅助信息、候选。原答只展示短正文，敏感或过长内容隐藏。真实点歌不会上传曲库。</p>
+                <div class="buttons">
+                  <button type="button" data-check="model" data-probe="spelling">测试所选样例</button>
+                  <button type="button" data-check="model" data-probe="spelling" data-suite="all">逐项测试全部预设</button>
+                  <button type="button" id="spell-stop" hidden>停止后续测试</button>
+                </div>
+                <div id="spell-results" class="check-result" role="status"></div>
+              </details>
             </article>
             <article>
               <h2>Songloft · 本机启动</h2>

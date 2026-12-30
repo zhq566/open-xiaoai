@@ -9,6 +9,7 @@ tool; "你好小七" turns the music down until the conversation ends.
 
 import asyncio
 import os
+import secrets
 import threading
 import time
 
@@ -16,7 +17,8 @@ from xiaozhi.ref import set_music
 from xiaozhi.services.audio.health import HEALTH
 from xiaozhi.services.music import server
 from xiaozhi.services.music.library import MusicLibrary
-from xiaozhi.services.music.player import NOT_HANDLED, MusicError, MusicPlayer, MusicSettings, shell_results
+from xiaozhi.services.music.player import NOT_HANDLED, MusicError, MusicPlayer, MusicSettings, shell_results, match_details
+from xiaozhi.services.music.intent import parse, voice_song
 
 
 class MusicService:
@@ -33,6 +35,8 @@ class MusicService:
         self.player = MusicPlayer(self.library, shell_results(run_shell), settings, session_active)
         self.end_after_reply = end_after_reply
         self.names = tuple(names)
+        self._preview_lock = threading.Lock()
+        self._preview = None
 
     def start(self):
         server.serve(self, self.settings.http_port)
@@ -76,7 +80,41 @@ class MusicService:
 
     def command(self, text, session=''):
         """A spoken request, from the xiaozhi provider."""
-        return self._answered(text, self._call(self.player.command(text, self.names, session)))
+        history = self.settings.song_history if session and self.settings.voice_recovery else None
+        generation = history.begin() if history else None
+        trace = {} if history else None
+        reply = self._call(self.player.command(text, self.names, session, trace=trace))
+        if trace and trace.get('query') and reply.get('handled'):
+            history.diagnostic(text, trace['query'])
+            history.record(generation, text, trace, reply)
+        return self._answered(text, reply)
+
+    def simulate(self, text):
+        """Resolve a hypothetical first utterance without entering the player or issuing a cast ticket."""
+        if self.settings.backend != 'songloft' or not self.settings.voice_recovery:
+            return dict(result='请使用本地智能模式并启用 Songloft。')
+        intent = parse(text, self.names)
+        if not intent or intent.action == 'play':
+            intent = voice_song(text, self.names, soundtracks=bool(self.settings.rewrite_song)) or intent
+        if intent and intent.action == 'confirm_title':
+            return dict(query=intent.query, result='语句不完整，需要先确认播放才会检索。')
+        if not intent or intent.action != 'play' or not intent.query or not intent.explicit:
+            return dict(result='不是明确的单曲点歌，请输入“播放 + 歌名”或“播放 + 歌手的歌名”。')
+        query = intent.query
+        found = self.library.assisted(query, simulation=True)
+        info = dict(query=query, **match_details(found), stages=found.stages)
+        if found.kind in ('track', 'artist'):
+            reason = '匹配到家庭曲库，优先使用家庭播放器。'
+        elif found.kind == 'metadata' and self.library.speaker_cast and found.method != 'artist':
+            if found.source == 'netease':
+                reason = '命中同步歌单，实际投放前还需核对实时单曲。'
+            elif found.tracks[0].speaker_track:
+                reason = '实时单曲可申请投放，尚未检查设备和播放权限。'
+            else:
+                reason = '缺少可投放的单曲标识。'
+        else:
+            reason = found.notice or '没有匹配，需补充歌手或歌名。'
+        return dict(**info, result=reason)
 
     def play_query(self, query):
         """Play what `query` finds ("" plays everything), for Hermes' tool."""
@@ -132,7 +170,15 @@ class MusicService:
                           netease_speaker_cast=self.library.speaker_cast)
         return status
 
-    def search(self, query, limit=10):
+    def cast_preview(self, ticket):
+        with self._preview_lock:
+            if (not self._preview or ticket != self._preview[0] or time.monotonic() >= self._preview[1]):
+                return dict(accepted=False, say='投放选择已失效，请重新搜索。')
+            _, _, query, track = self._preview
+            self._preview = None  # Consume before any device or plugin I/O, including on timeouts.
+        return self._call(self.player.confirm_cast(query, track))
+
+    def search(self, query, limit=10, *, panel=False):
         if self.settings.backend == 'songloft' and self.settings.voice_recovery:
             found = self.library.assisted(query)
         else:
@@ -146,6 +192,14 @@ class MusicService:
             if len(found.tracks) == 1 and found.method != 'artist':
                 base, version = version_info(found.tracks[0].title)
                 details.update(base_title=base, version=version)
+                track = found.tracks[0]
+                if (panel and self.library.speaker_cast and found.kind == 'metadata'
+                        and (track.speaker_track or (found.source == 'netease' and track.artist))):
+                    ticket = secrets.token_urlsafe(32)
+                    with self._preview_lock:
+                        self._preview = (ticket, time.monotonic() + 60, found.corrected_query or query, track)
+                    details['cast_ticket'] = ticket
+                    found.notice = '尚未播放。确认投放时会重新核对网易云实时单曲和音箱状态。'
         return {
             **details,
             "kind": found.kind, "artist": found.artist, "title": found.title,

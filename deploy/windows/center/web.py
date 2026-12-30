@@ -55,7 +55,16 @@ async def invalid(req, exc):
     # FastAPI's default response includes rejected inputs, which could be credentials.
     if req.url.path.startswith('/api/network/'):
         return error('请检查音箱接入操作和 IPv4 地址。', 422)
-    if req.url.path == '/api/check/model/current':
+    if req.url.path == '/api/music/simulate':
+        return error('请输入 1–100 个字符的点歌指令。', 422)
+    if any('music_model_max_tokens' in issue['loc'] for issue in exc.errors()):
+        return error('点歌纠错输出上限须为 64–8192 之间的整数。', 422)
+    if req.url.path == '/api/check/model/rewrite' and any('utterance' in issue['loc'] for issue in exc.errors()):
+        return error('请输入 2–100 字的点歌原话，不要包含敏感信息或链接。', 422)
+    if req.url.path == '/api/check/model/spelling' and any(
+            issue['loc'][-1] not in ('model', 'model_provider', 'model_base_url', 'key') for issue in exc.errors()):
+        return error('请检查纠错样例：无候选时限 2–18 个汉字；最多 5 个候选，预期须在候选中。请勿输入敏感信息。', 422)
+    if req.url.path.startswith('/api/check/model/'):
         return error('请检查服务类型、模型 ID 和基础地址。远程须用 HTTPS，地址不要包含 /chat/completions 或 /models。', 422)
     if any('title_corrections' in issue['loc'] for issue in exc.errors()):
         return error('纠错词典最多 40 行，每项 2–32 个中英文字或数字。不要重复、串联或填写敏感信息。', 422)
@@ -180,6 +189,21 @@ def check_current_model(form: options.ModelCheck):
     return {'message': options.check_model(form)}
 
 
+@app.post('/api/check/model/rewrite')
+def probe_rewrite(form: options.RewriteCheck):
+    return options.probe_spelling(form)
+
+
+@app.post('/api/check/model/spelling')
+def probe_spelling(form: options.SpellingCheck):
+    return options.probe_spelling(form)
+
+
+@app.post('/api/check/model/{kind}')
+def probe_model(kind: Literal['chat', 'tool'], form: options.ModelCheck):
+    return {'message': options.probe_model(form, kind)}
+
+
 @app.post('/api/check/{kind}')
 def check(kind: Literal['songloft', 'speaker', 'deepseek', 'model', 'voice']):
     return {'message': options.check(kind)}
@@ -187,6 +211,29 @@ def check(kind: Literal['songloft', 'speaker', 'deepseek', 'model', 'voice']):
 
 class Query(BaseModel):
     query: str = Field(min_length=1, max_length=100)
+
+
+@app.post('/api/music/history/{action}')
+def song_history(action: Literal['read', 'enable', 'disable', 'clear']):
+    from song_history import SongHistory
+    from .monitor import describe_song
+    data = SongHistory(m.RUN).panel(action)
+    return dict(enabled=data['enabled'], rows=[describe_song(row) for row in data['rows']])
+
+
+@app.post('/api/music/simulate')
+def simulate_music(data: Query):
+    from .monitor import simulate
+    return simulate(data.query.strip())
+
+
+@app.post('/api/music/cast')
+def cast_music(data: Ticket):
+    if supervisor.busy or (m.RUN / 'pending-restart').exists():
+        raise options.Problem('请等待服务操作完成，配置有变更时请先重启。')
+    with m.manager_lock():
+        from .monitor import cast_music as cast
+        return cast(data.ticket)
 
 
 @app.post('/api/music/stop')

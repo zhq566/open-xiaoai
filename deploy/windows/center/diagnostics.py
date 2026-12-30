@@ -65,7 +65,7 @@ def health_rows(start):
 
 
 STAGES = {'home': '家庭曲库', 'netease': '网易云已同步歌单', 'netease_live': '网易云实时搜索'}
-METHODS = {'dictionary': '纠错词典', 'near': '近音建议', 'model': '模型建议',
+METHODS = {'dictionary': '纠错词典', 'near': '近音建议', 'model': '模型建议', 'rewrite': 'AI 结构化改写',
            'exact': '完整歌名匹配', 'phonetic': '拼音匹配', 'artist': '歌手匹配',
            'version': '基础歌名匹配（版本回退）', 'studio': '录音室版优先',
            'filename': '歌手与本地文件名匹配', 'phonetic_version': '拼音与版本回退'}
@@ -161,7 +161,7 @@ def bridge_events():
 # Only these exact Bridge print prefixes can carry temporary text. Reject secret-shaped
 # messages in full, not just a matching substring. Never return arbitrary service output.
 TEXT = {'🔥 触发唤醒: ': '唤醒词', '💬 我说：': '识别', '🤖 小智：': '回答',
-        '🎵 音乐请求: ': '点歌请求', '🎵 歌名纠错: ': '歌名纠错'}
+        '🎵 音乐请求: ': '点歌请求', '🎵 歌名纠错: ': '歌名纠错', '🎵 点歌检索词: ': '提取的检索词'}
 PRIVATE = re.compile(r'(?i)密码|口令|密钥|验证码|令牌|凭据|授权码|私钥|银行卡|身份证|手机号|'
                      r'auth|bearer|cookie|token|secret|passw|api[ _-]?key|sk-|\w+://|www\.|'
                      r'[/\\@=]|[a-z0-9_-]{16,}|(?:\d[ .-]*){5}|(?:\d+\.){3}\d+')
@@ -192,6 +192,10 @@ class LiveView:
         if self.timer:
             self.timer.cancel()
         self.timer = self.lease = None
+        try:
+            (m.RUN / 'song-diagnostics-until').unlink(missing_ok=True)
+        except OSError:
+            pass  # The bridge also checks the hard expiry time.
 
     def _expire(self, ticket):
         with self.lock:
@@ -215,6 +219,7 @@ class LiveView:
             self._clear()
             self.lease = (ticket, time.monotonic() + seconds, time.time() + seconds,
                           proc.create_time(), path.stat().st_ino, end, skip)
+            (m.RUN / 'song-diagnostics-until').write_text(str(self.lease[2]), encoding='ascii')
             self.timer = threading.Timer(seconds, self._expire, args=(ticket,))
             self.timer.daemon = True
             self.timer.start()

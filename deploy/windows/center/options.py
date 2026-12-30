@@ -17,6 +17,7 @@ import manage as m
 import songloft_host as local
 import voice_route
 from music_options import DEFAULT_CORRECTIONS
+from title_spelling import DEFAULT_SPELL_TOKENS, MIN_SPELL_TOKENS, MAX_SPELL_TOKENS
 
 
 # Only expose these two lists from the same project defaults used by the bridge.
@@ -54,6 +55,49 @@ class ModelCheck(ModelSettings):
     key: SecretStr = SecretStr('')
 
 
+class MusicModelCheck(ModelCheck):
+    music_model_max_tokens: int = Field(default=DEFAULT_SPELL_TOKENS, ge=MIN_SPELL_TOKENS, le=MAX_SPELL_TOKENS)
+
+
+class RewriteCheck(MusicModelCheck):
+    utterance: str = Field(min_length=2, max_length=100)
+
+    @field_validator('utterance')
+    @classmethod
+    def check_request(cls, value):
+        from title_spelling import valid_request
+        if not valid_request(value):
+            raise ValueError('invalid song request')
+        return value
+
+
+class SpellingCheck(MusicModelCheck):
+    heard: str = Field(default='青花池', min_length=2, max_length=32)
+    focus: Literal['title', 'artist'] = 'title'
+    context: str = Field(default='', max_length=48)
+    candidates: list[str] = Field(default_factory=list, max_length=5)
+    expected: str = Field(default='', max_length=48)
+    unchanged: bool = False
+
+    @model_validator(mode='after')
+    def check_samples(self):
+        from song_history import safe
+        if 'heard' not in self.model_fields_set and 'expected' not in self.model_fields_set:
+            self.expected = '青花瓷'  # Legacy single-case button sends only model settings.
+        for value in (self.heard, self.context, self.expected, *self.candidates):
+            if value and (not safe(value) or not re.fullmatch(r'[一-鿿a-zA-Z0-9 ()（）·.\-]{1,48}', value)):
+                raise ValueError('invalid sample')
+        if not self.heard.strip() or any(not c.strip() for c in self.candidates):
+            raise ValueError('blank sample')
+        if not self.candidates and not re.fullmatch(r'[一-鿿]{2,18}', self.heard):
+            raise ValueError('plain Chinese only without candidates')
+        if not self.candidates and self.expected and not re.fullmatch(r'[一-鿿]{%d}' % len(self.heard), self.expected):
+            raise ValueError('expected must be the same length')
+        if self.expected and self.candidates and self.expected not in self.candidates:
+            raise ValueError('expected not in candidates')
+        return self
+
+
 class Options(ModelSettings):
     model_provider: Literal['deepseek', 'openai_compatible'] = 'deepseek'
     voice_mode: Literal['local', 'official', 'custom'] = 'local'
@@ -66,6 +110,8 @@ class Options(ModelSettings):
     netease_speaker_cast: bool = False
     title_corrections: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CORRECTIONS), max_length=40)
     music_model_help: bool = False
+    music_model_rewrite: bool = False
+    music_model_max_tokens: int = Field(default=DEFAULT_SPELL_TOKENS, ge=MIN_SPELL_TOKENS, le=MAX_SPELL_TOKENS)
     music_attenuation: int = Field(default=10, ge=0, le=24)
     auto_recover: bool = False
     songloft_autostart: bool = False
@@ -206,6 +252,8 @@ def save(change):
         base, loopback = m.model_endpoint(update)
         if not loopback and not key and (base != before['model_base_url'] or not m.model_key(update)):
             raise Problem('首次使用或更换兼容服务地址时，请填写该服务的 API 密钥。')
+    if not update['music_model_help']:
+        update['music_model_rewrite'] = False
     if update['netease_live_search']:
         update['netease_metadata'] = True
     if not (update['songloft'] and update['netease_live_search'] and update['voice_mode'] == 'local'):
@@ -341,9 +389,9 @@ def check(kind):
     return check_model()
 
 
-def check_model(form: ModelCheck | None = None):
+def _model_target(form):
     saved = m.settings()
-    cfg = saved if form is None else form.model_dump(exclude={'key'})
+    cfg = saved if form is None else form.model_dump(include=set(ModelSettings.model_fields))
     base, loopback = m.model_endpoint(cfg)
     same = (cfg.get('model_provider', 'deepseek') == saved.get('model_provider', 'deepseek')
             and base == m.model_endpoint(saved)[0])
@@ -353,6 +401,130 @@ def check_model(form: ModelCheck | None = None):
         key = m.model_key(saved)
     if not key and not loopback:
         raise Problem('请填写当前模型服务的 API 密钥。更换服务或地址后不能沿用原密钥。')
+    return cfg, base, key, changed
+
+
+def probe_spelling(form: SpellingCheck | RewriteCheck):
+    import time
+    from title_spelling import spelling_payload, parse_answer, rewrite_payload, parse_rewrite
+    from song_history import PRIVATE
+    cfg, base, key, _ = _model_target(form)
+    rewrite = isinstance(form, RewriteCheck)
+    if rewrite:
+        payload = rewrite_payload(cfg['model'], form.utterance, form.music_model_max_tokens)
+    else:
+        payload = spelling_payload(cfg['model'], form.heard, focus=form.focus, context=form.context,
+                                   candidates=form.candidates, max_tokens=form.music_model_max_tokens)
+    headers = {'Authorization': 'Bearer ' + key} if key else {}
+    started = time.monotonic()
+    raw = answer = ''
+    used = None
+
+    def report(status, message):
+        return dict(status=status, message=message, raw=raw, normalized=answer,
+                    max_tokens=form.music_model_max_tokens, completion_tokens=used,
+                    elapsed_ms=round((time.monotonic() - started) * 1000))
+
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.post(base + '/chat/completions', json=payload, headers=headers,
+                              timeout=(2, 12), allow_redirects=False) as response:
+                if response.status_code != 200:
+                    return report('http', f'HTTP {response.status_code}，请检查模型、权限和接口支持。')
+                data = response.json()
+                choice = data['choices'][0]
+                usage = data.get('usage')
+                if isinstance(usage, dict) and type(usage.get('completion_tokens')) is int and usage['completion_tokens'] >= 0:
+                    used = usage['completion_tokens']
+        if rewrite:
+            content = None  # Never display unparsed JSON, including partial answers.
+            suggestion, state = parse_rewrite(choice, key)
+            if state == 'ok':
+                return {**report('observe', '结构有效，尚未核对曲库。'), 'suggestion': suggestion}
+            if state == 'format':
+                return report(state, '请返回单个包含 keyword、title、artist 的 JSON 对象，不能附加解释或无关搜索词。')
+            if state == 'hidden':
+                return report(state, '输出包含敏感格式或过长，已隐藏且不采纳。')
+            if state == 'abstain':
+                return report(state, '模型不确定，未改写。')
+        else:
+            answer, state = parse_answer(choice, form.heard, form.candidates)
+            content = choice['message'].get('content')
+        if isinstance(content, str) and content:
+            text = content.strip()
+            if ((key and (key in content or key in answer)) or PRIVATE.search(text) or len(content) > 120
+                    or re.search(r'<[^>]*>|推理过程|思考过程', text) or not text.isprintable()):
+                answer = ''
+                if state != 'truncated':
+                    return report('hidden', '输出包含敏感格式、多行或过长，已隐藏且不采纳。')
+            else:
+                raw = text
+    except requests.Timeout:
+        return report('timeout', '模型响应超时。')
+    except (ValueError, AttributeError, KeyError, IndexError, TypeError):
+        return report('invalid', '未收到兼容的对话响应。')
+    except requests.RequestException:
+        return report('network', '模型连接失败，请检查网络和证书。')
+    if state == 'ok':
+        if form.unchanged:
+            ok = answer == form.heard
+        elif not form.expected:
+            return report('observe', '未填写预期，仅展示结果，不判分。')
+        else:
+            ok = answer == form.expected
+        if ok:
+            return report('pass', '纠错通过。' if raw == answer else '通过，已规范化输出格式。')
+        return report('mismatch', '不应修改原文。' if form.unchanged else '格式有效，但与预期不符。')
+    if state == 'abstain' and not form.expected and not form.unchanged:
+        return report('observe', '未填写预期，模型选择不猜测。')
+    if state == 'abstain' and form.unchanged:
+        return report('pass', '通过，模型选择不猜测。')
+    return report(state, {
+        'truncated': f'服务报告长度截断（本次请求上限 {form.music_model_max_tokens} Token），请调整上限或检查模型上下文限制。',
+        'interrupted': '模型输出被中止。',
+        'format': '格式不符：只接受单个等字数的中文结果，不接受解释或多个答案。',
+        'empty': '模型返回空正文，无法判断。', 'outside': '没有返回指定候选中的单个原文。',
+        'abstain': '模型不确定，未提供纠错建议。',
+    }[state])
+
+
+def probe_model(form: ModelCheck, kind):
+    cfg, base, key, _ = _model_target(form)
+    payload = dict(model=cfg['model'], stream=False, max_tokens=128,
+                   messages=[dict(role='user', content='只回复两个汉字：收到')])
+    if kind == 'tool':
+        payload['messages'][0]['content'] = '请调用 sample_color 工具，参数 color 为 blue。不要回复文字。'
+        payload['tools'] = [dict(type='function', function=dict(name='sample_color', description='模拟示例，不执行操作',
+                            parameters=dict(type='object', properties=dict(color=dict(type='string')), required=['color'])))]
+    elif kind != 'chat':
+        raise Problem('请选择模型测试类型。')
+    headers = {'Authorization': 'Bearer ' + key} if key else {}
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.post(base + '/chat/completions', json=payload, headers=headers,
+                              timeout=(2, 12), allow_redirects=False) as response:
+                if response.status_code != 200:
+                    raise Problem(f'测试未通过（HTTP {response.status_code}），请检查模型、权限和接口支持。')
+                message = response.json()['choices'][0]['message']
+        if kind == 'tool':
+            calls = message.get('tool_calls') or []
+            if len(calls) == 1 and calls[0].get('type') == 'function':
+                fn = calls[0]['function']
+                if fn['name'] == 'sample_color' and json.loads(fn['arguments']) == {'color': 'blue'}:
+                    return '模拟工具调用通过：名称与参数正确，未执行工具。'
+            raise Problem('模型未按要求返回模拟工具调用。请检查工具调用支持。')
+        content = (message.get('content') or '').strip()
+        if not content:
+            raise Problem('模型返回了空回答。')
+        return '对话测试通过。' if content == '收到' else '模型返回了文字，但未严格按要求回复“收到”。'
+    except (requests.RequestException, ValueError, AttributeError, KeyError, IndexError, TypeError):
+        raise Problem('模型请求超时、连接失败或响应格式不兼容。') from None
+
+
+def check_model(form: ModelCheck | None = None):
+    cfg, base, key, changed = _model_target(form)
     try:
         data = request(base + '/models', key, timeout=8)
     except requests.exceptions.JSONDecodeError:

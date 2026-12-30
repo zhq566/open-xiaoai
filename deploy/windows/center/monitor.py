@@ -159,13 +159,63 @@ def stop_music():
     return {'message': '已发送停止音乐指令。'}
 
 
+def describe_song(data):
+    from .diagnostics import METHODS, music_stages
+    sources = {'local': '家庭本地', 'dav': '自有 WebDAV', 'netease': '已同步歌单', 'netease_live': '网易云实时搜索'}
+    result = {k: data[k][:200] for k in ('text', 'query', 'corrected', 'artist', 'title', 'result')
+              if isinstance(data.get(k), str)}
+    return dict(**result, correction=METHODS.get(data.get('correction'), ''),
+                method=METHODS.get(data.get('method'), ''), source=sources.get(data.get('source'), ''),
+                stages=music_stages(data.get('stages')))
+
+
+def simulate(text):
+    from song_history import safe
+    if not text or not safe(text):
+        raise Problem('请输入简短点歌指令，不要包含敏感信息或链接。')
+    cfg = m.settings()
+    proc = m.process('bridge')
+    if not cfg['songloft'] or not proc or not m.owns_ports(proc, 'bridge', cfg):
+        raise Problem('请先启动音乐桥接。')
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.post(m.MUSIC + '/music/simulate', json={'text': text},
+                                timeout=(1, 17), allow_redirects=False)
+    if response.status_code != 200:
+        raise Problem('模拟检索失败，请检查桥接版本并重启桥接。')
+    return describe_song(dict(response.json(), text=text))
+
+
+def cast_music(ticket):
+    cfg = m.settings()
+    proc = m.process('bridge')
+    if (not cfg['songloft'] or cfg.get('netease_speaker_cast') is not True or cfg.get('voice_mode') != 'local'
+            or not cfg.get('netease_live_search') or not proc or not m.owns_ports(proc, 'bridge', cfg)):
+        raise Problem('请先启用本地智能、网易云实时检索和音箱投放，并重启桥接。')
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(m.MUSIC + '/music/cast', json={'ticket': ticket},
+                                    timeout=(1, 16), allow_redirects=False)
+            if response.status_code != 200:
+                raise Problem('投放结果未确认，请检查桥接版本和 Songloft 状态。')
+            data = response.json()
+    except (requests.RequestException, ValueError):
+        raise Problem('投放结果未确认，请先在 Songloft 查看播放状态。') from None
+    if data.get('accepted') is not True:
+        raise Problem(data.get('say') or '未确认投放，请先检查音箱状态。')
+    return {'message': '已向 Songloft 音箱提交投放，实际播放请在 Songloft 查看。'}
+
+
 def search(query):
     cfg = m.settings()
     proc = m.process('bridge')
     if not cfg['songloft'] or not proc or not m.owns_ports(proc, 'bridge', cfg):
         raise Problem('请先启动音乐桥接。')
-    data = request(m.MUSIC + '/music/search?q=' + quote(query, safe=''), timeout=12)
+    data = request(m.MUSIC + '/music/search?panel=1&q=' + quote(query, safe=''), timeout=12)
     result = {k: data.get(k) for k in ('kind', 'count', 'source', 'notice', 'title', 'artist')}
+    if re.fullmatch(r'[A-Za-z0-9_-]{43}', str(data.get('cast_ticket'))):
+        result['cast_ticket'] = data['cast_ticket']
     from .diagnostics import METHODS, music_stages
     result['stages'] = music_stages(data.get('stages'))
     result['method'] = METHODS.get(str(data.get('method')), '')

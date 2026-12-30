@@ -117,7 +117,10 @@ _PLATFORM_AFTER = re.compile(rf'^{_PLATFORM}(?:里|上)?(?:的)?(?=.+)')
 _FRAGMENT = re.compile(rf'(?:{_PLATFORM}|音乐)的([一-鿿]{{2,18}})')
 
 
-def voice_song(text, names=()):
+SOUNDTRACK = re.compile(r'(?:主题曲|片头曲|片尾曲|插曲)$')
+
+
+def voice_song(text, names=(), *, soundtracks=False):
     """Local voice only: explicit platform command, or a clipped title needing consent."""
     original = clean(text, names)
     t = original
@@ -134,6 +137,11 @@ def voice_song(text, names=()):
         return None
     rest = match['rest']
     title = _PLATFORM_AFTER.sub('', rest)
+    # Only opted-in, explicit music requests can override the general movie/TV exclusion.
+    if (soundtracks and match['verb'] in _PLAY_VERBS and SOUNDTRACK.search(title)
+            and re.fullmatch(r'(?:电影|电视剧|动画片?)[一-鿿a-z0-9]{2,40}', title)
+            and not _NOT_MUSIC.search(re.sub(r'^(电影|电视剧|动画片?)', '', title))):
+        return Intent('play', query=title, explicit=True, music=True)
     if title != rest:
         t = t[:match.start('rest')] + title
     return parse(t) if t != original else None
@@ -216,4 +224,5 @@ def parse(text, names=()):
     # A bare "播放狂飙" may be a show for the TV: only a song word, a singer ("梁静茹的勇气")
     # or 听 makes a miss ours to answer ("曲库里没找到"); otherwise the model gets it.
     music = qty in _SONG_QTY or singer or "的" in query or bool(_MUSIC_WORDS.search(query)) or "听" in verb
-    return Intent("play", query=query, strict=not (explicit or qty), music=music, explicit=explicit)
+    return Intent("play", query=query, strict=not (explicit or qty), music=music, explicit=explicit,
+                  mode='artist_only' if singer else '')
