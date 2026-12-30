@@ -3,6 +3,7 @@ import concurrent.futures
 import re
 import shlex
 import threading
+import time
 
 from config import APP_CONFIG
 from xiaozhi.ref import (
@@ -179,6 +180,7 @@ class __EventManager:
         self.next_step_loop = None
         self.session_future = None
         self.state_lock = threading.Lock()
+        self._native_listen_until = 0.0
         # After a barge-in: where the keyword (roughly) ended and where
         # listening starts.
         self.keyword_at = None
@@ -271,7 +273,7 @@ class __EventManager:
             return ("interrupted", None)
         return result
 
-    def _begin_session(self, step, ignored_steps=()):
+    def _begin_session(self, step, ignored_steps=(), **context):
         if not get_env("CLI"):
             return
         session_id = self._set_step(
@@ -281,11 +283,28 @@ class __EventManager:
         )
         if session_id is None:
             return
-        self.start_session(session_id, step)
+        self.start_session(session_id, step, **context)
 
     def on_interrupt(self):
         """用户打断（小爱同学）"""
+        self.on_native_speech()
         self._begin_session(Step.on_interrupt)
+
+    def on_native_speech(self):
+        # Native recognition runs on the speaker. Keep a silence deadline in
+        # case its final result is lost; partial results extend the window.
+        self._native_listen_until = time.monotonic() + APP_CONFIG['wakeup']['timeout']
+
+    async def on_native_final(self, text):
+        session_id = self.session_id
+        try:
+            if text:
+                await self.wakeup(text, 'xiaoai')
+        finally:
+            # A handoff to 小智 or a new wake now owns the music volume.
+            with self.state_lock:
+                if self.session_id == session_id and self.current_step == Step.on_interrupt:
+                    self._native_listen_until = 0.0
 
     def on_wakeup(self):
         """用户唤醒（你好小智）"""
@@ -351,8 +370,10 @@ class __EventManager:
             self.end_after_reply = True
 
     def session_active(self):
-        """A conversation with 小七 is going on (not idle, not handed to 小爱同学)."""
-        return self.current_step not in (Step.idle, Step.on_interrupt)
+        """Keep music quiet for the bridge conversation or native capture."""
+        if self.current_step == Step.on_interrupt:
+            return time.monotonic() < self._native_listen_until
+        return self.current_step != Step.idle
 
     def _on_session_done(self, future):
         with self.state_lock:
@@ -365,7 +386,7 @@ class __EventManager:
         except Exception as error:
             print(f"❌ 对话状态机异常: {error}")
 
-    def start_session(self, session_id, trigger_step):
+    def start_session(self, session_id, trigger_step, **context):
         xiaozhi = get_xiaozhi()
         loop = getattr(xiaozhi, "loop", None)
         if not loop or loop.is_closed() or not loop.is_running():
@@ -373,7 +394,7 @@ class __EventManager:
             return
 
         future = asyncio.run_coroutine_threadsafe(
-            self.__start_session(session_id, trigger_step), loop
+            self.__start_session(session_id, trigger_step, **context), loop
         )
         with self.state_lock:
             previous_future = self.session_future
@@ -382,7 +403,7 @@ class __EventManager:
             previous_future.cancel()
         future.add_done_callback(self._on_session_done)
 
-    async def __start_session(self, session_id, trigger_step):
+    async def __start_session(self, session_id, trigger_step, *, music_keyword=None):
         if not get_env("CLI"):
             return
 
@@ -437,11 +458,20 @@ class __EventManager:
             await self._end_session(session_id, xiaozhi, speaker, reason="exit_after_answer",
                                     goodbye=False)
             return
+        # 小爱自己收音，不会走到下面的 VAD。调音仍在桥接主循环执行。
+        if trigger_step == Step.on_interrupt and self.session_active():
+            self._in_background(self._music("on_listen"))
         await xiaozhi.protocol.send_abort_speaking(AbortReason.ABORT)
-
-        # 小爱同学唤醒时，直接打断
         if trigger_step == Step.on_interrupt:
             return
+
+        if music_keyword is not None:
+            # 先停掉上一轮收音，再播放问候。不要回放包含问候语的麦克风历史。
+            if not await self._wake_prompt(music_keyword, 'kws'):
+                await self._end_session(session_id, xiaozhi, speaker, reason='wake_cancelled', goodbye=False)
+                return
+            if not self._is_current_session(session_id):
+                return
 
         if trigger_step == Step.on_barge_in:
             # A short tone instead of the wake greeting; listen at once. The
@@ -454,6 +484,16 @@ class __EventManager:
             await asyncio.sleep(get_vad_setting("tts_end_guard_ms", 300) / 1000)
             if not self._is_current_session(session_id):
                 return
+
+        # 小爱转入、打断和追问不一定经过关键词唤醒。每轮收音前都重新压低音乐，
+        # 但不要让音箱控制超时阻塞收音，或让旧会话重新开启 VAD。
+        if get_music():
+            try:
+                await asyncio.wait_for(self._music("on_listen"), 0.5)
+            except asyncio.TimeoutError:
+                pass  # 播放器会在会话期间重试。
+        if not self._is_current_session(session_id):
+            return
 
         # 检查是否有人说话
         print(f"🎙️ 等待用户说话: session={session_id} trigger={trigger_step}")
@@ -594,7 +634,7 @@ class __EventManager:
 
     @staticmethod
     async def _music(event):
-        """Tell the music player (if any) that 小七 woke up or went back to sleep."""
+        """Notify the music player of wake, listening and session exit."""
         music = get_music()
         if not music:
             return
@@ -613,23 +653,27 @@ class __EventManager:
                 pass
             player = guarded_player()
             if player and player.playing:
-                # No long greeting over a one-breath command. Replay from the KWS hit.
-                self.keyword_at = position
-                self.listen_from = max(0, position - 1600) if position is not None else None
-                HEALTH.emit('music_wake')
-                self._begin_session(Step.on_music_wake)
+                greeting = APP_CONFIG['wakeup'].get('music_greeting', True)
+                HEALTH.emit('music_wake', greeting=greeting)
+                # Only replay from the KWS hit for a one-breath command without a prompt.
+                self.keyword_at = None if greeting else position
+                self.listen_from = max(0, position - 1600) if self.keyword_at is not None else None
+                self._begin_session(Step.on_music_wake, music_keyword=text if greeting else None)
                 return
+        if await self._wake_prompt(text, source):
+            self.on_wakeup()
+
+    @staticmethod
+    async def _wake_prompt(text, source):
         before_wakeup = APP_CONFIG["wakeup"]["before_wakeup"]
         get_kws().pause()  # 暂停 KWS 检测
         try:
-            wakeup = await before_wakeup(get_speaker(), text, source)
+            return await before_wakeup(get_speaker(), text, source)
         except Exception as error:
-            wakeup = False
             print(f"❌ 唤醒处理失败: {error}")
+            return False
         finally:
             get_kws().resume()  # 恢复 KWS 检测
-        if wakeup:
-            self.on_wakeup()
 
 
 EventManager = __EventManager()

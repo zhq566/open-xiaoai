@@ -225,6 +225,11 @@ class MusicService:
         self.player.reset_turn()
         await self.player.duck()
 
+    async def on_listen(self):
+        # A follow-up may still need the pending song/title confirmation.
+        # Once listening starts the session itself controls the quiet window.
+        await self.player.duck(hold=False)
+
     async def on_session_end(self):
         # An exit cancelled by a new conversation must not bring the music back.
         if not self.player.session_active():

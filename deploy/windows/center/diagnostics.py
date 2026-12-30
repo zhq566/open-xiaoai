@@ -24,7 +24,7 @@ HEALTH = {
     'session_exit_prompt_error': '退出提示音播放失败',
     'input_callback_error': '音频输入处理失败', 'music_error': '音乐操作失败',
     'music_play': '家庭音乐开始播放', 'music_stop': '家庭音乐已停止',
-    'music_wake': '播放中唤醒，直接接收指令', 'music_duck': '音乐已降音量',
+    'music_wake': '音乐播放中唤醒', 'music_duck': '音乐已降音量',
     'music_unduck': '音乐恢复音量', 'music_listen_end': '播放中单轮对话结束',
     'music_listen_timeout': '播放中未得到有效短指令，已结束聆听',
     'music_followup': '点歌待补充或确认',

@@ -71,7 +71,7 @@ class SessionExitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_playback_noise_aborts_without_sending_asr_stop(self):
         player = SimpleNamespace(settings=SimpleNamespace(voice_recovery=True), playing=True, awaiting=lambda: False)
-        music = SimpleNamespace(player=player, on_session_end=AsyncMock())
+        music = SimpleNamespace(player=player, on_listen=AsyncMock(), on_session_end=AsyncMock())
         proto = self.xiaozhi.protocol
         proto.send_start_listening = AsyncMock()
         proto.send_stop_listening = AsyncMock()
@@ -83,29 +83,59 @@ class SessionExitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.manager.current_step, Step.idle)
             self.assertFalse(self.kws.paused)
 
-    async def test_music_wake_preserves_command_and_skips_greeting(self):
+    async def test_music_wake_ducks_then_greets_before_listening(self):
         player = SimpleNamespace(settings=SimpleNamespace(voice_recovery=True), playing=True, awaiting=lambda: False)
-        music = SimpleNamespace(player=player, on_wake=AsyncMock(), on_session_end=AsyncMock())
+        order = []
+        music = SimpleNamespace(player=player, on_wake=AsyncMock(side_effect=lambda: order.append('duck')),
+                                on_listen=AsyncMock(side_effect=lambda: order.append('listen')),
+                                on_session_end=AsyncMock(side_effect=lambda: order.append('restore')))
+        self.xiaozhi.ignore_tts_until_stt = Mock()
+
+        async def play(text):
+            self.assertTrue(self.kws.paused)
+            self.assertTrue(self.manager.session_active())
+            self.vad.resume.assert_not_called()
+            order.append(text)
+            return True
+
+        speaker = SimpleNamespace(play=AsyncMock(side_effect=play))
+        with (patch('xiaozhi.event.get_music', return_value=music),
+              patch('xiaozhi.event.get_speaker', return_value=speaker)):
+            await self.manager.wakeup('天猫精灵', 'kws', 20000)
+            await asyncio.wait_for(asyncio.wrap_future(self.manager.session_future), 1)
+            await asyncio.sleep(0)
+        self.assertEqual(order, ['duck', '你好主人', 'listen', 'restore'])
+        self.vad.resume.assert_called_once_with('speech')  # No replay of the greeting.
+        self.assertFalse(self.kws.paused)
+        self.assertEqual(self.manager.current_step, Step.idle)
+
+    async def test_music_wake_preserves_command_and_skips_greeting_when_disabled(self):
+        player = SimpleNamespace(settings=SimpleNamespace(voice_recovery=True), playing=True, awaiting=lambda: False)
+        music = SimpleNamespace(player=player, on_wake=AsyncMock(), on_listen=AsyncMock(), on_session_end=AsyncMock())
         self.xiaozhi.ignore_tts_until_stt = Mock()
         with patch('xiaozhi.event.get_music', return_value=music), patch.object(self.manager, 'start_session'), \
-                patch.dict(event_module.APP_CONFIG['wakeup'], {'before_wakeup': AsyncMock()}):
+                patch.dict(event_module.APP_CONFIG['wakeup'], {'music_greeting': False, 'before_wakeup': AsyncMock()}):
             await self.manager.wakeup('天猫精灵', 'kws', 20000)
             self.assertEqual(self.manager.current_step, Step.on_music_wake)
             music.on_wake.assert_awaited_once()
             event_module.APP_CONFIG['wakeup']['before_wakeup'].assert_not_awaited()
             await self.manager._EventManager__start_session(self.manager.session_id, Step.on_music_wake)
+            music.on_listen.assert_awaited_once()
             self.vad.resume.assert_called_once_with('speech', since=18400)
             self.assertEqual(self.manager.current_step, Step.idle)
 
     async def test_playback_does_not_keep_listening_after_reply(self):
         player = SimpleNamespace(settings=SimpleNamespace(voice_recovery=True), playing=True, awaiting=lambda: False)
-        music = SimpleNamespace(player=player, on_session_end=AsyncMock())
+        music = SimpleNamespace(player=player, on_listen=AsyncMock(), on_session_end=AsyncMock())
         with patch('xiaozhi.event.get_music', return_value=music):
             await self.run_timeout()
             self.assertEqual(self.manager.current_step, Step.idle)
             self.vad.resume.assert_not_called()
+            music.on_listen.assert_not_awaited()
             player.awaiting = lambda: True
+            self.manager._set_step(Step.on_tts_end, new_session=True)
             await self.run_timeout()
+            music.on_listen.assert_awaited_once()
             self.vad.resume.assert_called_once_with('speech')
 
     async def run_timeout(self):

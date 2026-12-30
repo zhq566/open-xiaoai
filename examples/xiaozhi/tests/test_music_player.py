@@ -289,6 +289,40 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.speaker.volumes()[-1], 255)
         self.assertFalse(self.player.ducked)
 
+    async def test_listening_reapplies_quiet_level_without_ramping_up(self):
+        self.player.settings.music_db = 10
+        self.player.settings.duck_db = 45
+        self.player.playing = True
+        self.active = True
+        await self.player.duck()
+        await self.player.duck()
+        await self.player.unduck()  # A late exit must not raise the volume.
+        self.assertEqual(self.speaker.volumes(), [softvol(55), softvol(55)])
+        self.active = False
+        await self.player.unduck()
+        self.assertEqual(self.speaker.volumes()[-1], softvol(10))
+
+    async def test_queued_restore_checks_for_new_session_after_lock(self):
+        self.player.playing = True
+        await self.player.duck()
+        async with self.player._lock:
+            restore = asyncio.create_task(self.player.unduck())
+            await asyncio.sleep(0)
+            self.active = True
+        await restore
+        self.assertTrue(self.player.ducked)
+        self.assertEqual(self.speaker.volumes(), [softvol(20)])
+
+    async def test_failed_volume_command_is_not_reported_as_success(self):
+        self.player.playing = True
+        with (patch('xiaozhi.services.music.player.HEALTH') as health,
+              patch.object(self.player, 'run_shell', return_value=SimpleNamespace(exit_code=1))):
+            await self.player.duck()
+            await self.player.unduck()
+            health.emit.assert_not_called()
+        await self.player.unduck()
+        self.assertEqual(self.speaker.volumes()[-1], 255)
+
     async def test_watchdog_restores_the_music_without_a_conversation(self):
         await self.player.command("播放梁静茹的勇气")
         await self.player.duck()
@@ -298,9 +332,13 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.clock.now += 60
         await asyncio.sleep(0.05)
         self.assertTrue(self.player.ducked)  # a conversation keeps it down
+        # A mixer reset on the speaker cannot be detected from the cached flag.
+        self.assertGreater(len(self.speaker.volumes()), 2)
+        self.assertEqual(set(self.speaker.volumes()[1:]), {softvol(20)})
         self.active = False
         await asyncio.sleep(0.05)
         self.assertFalse(self.player.ducked)
+        self.assertEqual(self.speaker.volumes()[-1], 255)
 
 
 class ServerTests(unittest.TestCase):
@@ -426,7 +464,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             protocol=SimpleNamespace(send_abort_speaking=AsyncMock()),
         )
         self.xiaozhi.set_device_state = lambda state: setattr(self.xiaozhi, "device_state", state)
-        self.music = SimpleNamespace(on_wake=AsyncMock(), on_session_end=AsyncMock())
+        self.music = SimpleNamespace(on_wake=AsyncMock(), on_listen=AsyncMock(), on_session_end=AsyncMock())
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         for name, value in {"get_env": "1", "get_xiaozhi": self.xiaozhi, "get_vad": self.vad,
@@ -453,6 +491,34 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.wakeup("播放音乐", "xiaoai")
         self.music.on_wake.assert_awaited_once()
 
+    async def test_every_listen_starts_quiet_before_vad_and_keeps_pending_song(self):
+        speaker = FakeSpeaker()
+        music = MusicService(MusicSettings(enabled=True, index_path='', voice_recovery=True),
+                             asyncio.get_running_loop(), speaker, session_active=self.manager.session_active)
+        music.player.playing = True
+        self.xiaozhi.ignore_tts_until_stt = Mock()
+        self.xiaozhi.protocol.send_start_listening = AsyncMock()
+        self.xiaozhi.protocol.send_stop_listening = AsyncMock()
+        with (patch('xiaozhi.event.get_music', return_value=music),
+              patch('xiaozhi.event.get_audio_codec', return_value=Mock()),
+              patch('xiaozhi.event.set_speech_frames'), patch('xiaozhi.services.music.player.HEALTH'),
+              patch.dict(event_module.APP_CONFIG['barge_in'], {'prompt_tone': ''})):
+            for trigger in (Step.on_wakeup, Step.on_music_wake, Step.on_barge_in, Step.on_tts_end):
+                with self.subTest(trigger=trigger):
+                    self.manager._set_step(trigger, new_session=True)
+                    music.player._ask('session', '勇气', '请确认歌名')
+                    speaker.scripts.clear()
+                    seen = []
+                    self.vad.resume.side_effect = lambda target: seen.append(
+                        (target, speaker.volumes(), music.player.awaiting()))
+                    with patch.object(self.manager, 'wait_next_step', side_effect=[
+                            (Step.on_speech, b'speech'), (Step.on_silence, None), ('timeout', None)]):
+                        await self.manager._EventManager__start_session(self.manager.session_id, trigger)
+                    self.assertEqual(seen, [('speech', [softvol(20)], True), ('silence', [softvol(20)], True)])
+                    await asyncio.sleep(0)
+                    self.assertEqual(speaker.volumes()[-1], 255)
+                    self.assertFalse(music.player.ducked)
+
     async def test_answer_to_a_music_request_ends_the_conversation_quietly(self):
         self.manager._set_step(Step.on_wakeup, new_session=True)
         self.manager.request_end_after_reply()
@@ -475,6 +541,47 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.manager.end_after_reply)
         self.goodbye.assert_awaited_once()  # ended by the timeout, as usual
         self.music.on_session_end.assert_awaited()
+
+    async def test_native_wake_holds_music_until_final_or_timeout(self):
+        from xiaozhi.xiaoai import XiaoAI
+
+        async def recognize(results, final=False):
+            line = {'header': {'namespace': 'SpeechRecognizer', 'name': 'RecognizeResult'},
+                    'payload': {'results': results, 'is_final': final}}
+            await XiaoAI.on_event(json.dumps({'event': 'instruction', 'data': {'NewLine': json.dumps(line)}}))
+
+        clock = Clock()
+        speaker = FakeSpeaker()
+        music = MusicService(MusicSettings(enabled=True, index_path=''), asyncio.get_running_loop(),
+                             speaker, session_active=self.manager.session_active)
+        music.player.playing = True
+        with (patch('xiaozhi.xiaoai.EventManager', self.manager), patch('xiaozhi.event.get_music', return_value=music),
+              patch('xiaozhi.event.time', monotonic=clock), patch('xiaozhi.services.music.player.HEALTH'),
+              patch.object(self.manager, 'start_session'),
+              patch.dict(event_module.APP_CONFIG['wakeup'], {'timeout': 20, 'before_wakeup': AsyncMock(return_value=True)})):
+            await recognize([{'text': ''}])
+            self.assertEqual(self.manager.current_step, Step.on_interrupt)
+            await self.manager._EventManager__start_session(self.manager.session_id, Step.on_interrupt)
+            await asyncio.sleep(0)
+            self.vad.resume.assert_not_called()
+            self.assertEqual(speaker.volumes(), [softvol(20)])
+            clock.now += 15
+            await recognize([{'text': '现在'}])
+            clock.now += 10
+            self.assertTrue(self.manager.session_active())
+            await recognize([], final=True)
+            self.assertFalse(self.manager.session_active())
+            watchdog = asyncio.create_task(music.player.watchdog(interval=0.01))
+            self.addCleanup(watchdog.cancel)
+            await asyncio.sleep(0.05)
+            self.assertEqual(speaker.volumes()[-1], 255)
+            await recognize([])
+            clock.now += 21  # No final recognition message.
+            self.assertFalse(self.manager.session_active())
+            await recognize([])
+            await recognize([{'text': '召唤小智'}], final=True)
+            self.assertEqual(self.manager.current_step, Step.on_wakeup)
+            self.assertTrue(self.manager.session_active())
 
     async def test_session_active(self):
         self.assertFalse(self.manager.session_active())

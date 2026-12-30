@@ -151,13 +151,18 @@ class XiaoAI:
                 and line.get("header", {}).get("namespace") == "SpeechRecognizer"
                 and line.get("header", {}).get("name") == "RecognizeResult"
             ):
-                text = line.get("payload", {}).get("results")[0].get("text")
-                if not text and not line.get("payload", {}).get("is_vad_begin"):
+                payload = line.get("payload", {})
+                results = payload.get("results") or []
+                text = results[0].get("text") if results else ""
+                if payload.get("is_final"):
+                    if text:
+                        print(f"🔥 收到指令: {text}")
+                    await EventManager.on_native_final(text)
+                elif not text and not payload.get("is_vad_begin"):
                     print("🔥 唤醒小爱")
                     EventManager.on_interrupt()
-                elif text and line.get("payload", {}).get("is_final"):
-                    print(f"🔥 收到指令: {text}")
-                    await EventManager.wakeup(text, "xiaoai")
+                else:
+                    EventManager.on_native_speech()
         elif event_type == "playing":
             get_speaker().status = event_data.lower()
 

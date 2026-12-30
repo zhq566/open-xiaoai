@@ -761,38 +761,55 @@ class MusicPlayer:
 
     # ---- ducking --------------------------------------------------------
 
-    async def duck(self):
-        """Quieter music while 小七 listens and answers."""
-        self._duck_until = self.clock() + self.settings.duck_hold_s
-        if self.ducked:
-            return
+    async def duck(self, *, hold=True):
+        """Request quiet playback even if a song starts after listening begins."""
+        self._duck_until = self.clock() + self.settings.duck_hold_s if hold else 0.0
+        first = not self.ducked
         self.ducked = True
         async with self._lock:
-            if self.playing:
-                await self._fade(self._level(False), self._level(True))
-                HEALTH.emit("music_duck")
+            if self.playing and self.ducked:
+                # Write the target directly: replaying a fade from full volume
+                # would briefly turn the music UP on each listening turn.
+                if await self._set_levels([self._level(True)]) and first:
+                    HEALTH.emit("music_duck")
 
     async def unduck(self):
-        if not self.ducked:
-            return
-        self.ducked = False
         async with self._lock:
-            if self.playing and not self.ducked:
-                await self._fade(self._level(True), self._level(False))
-                HEALTH.emit("music_unduck")
+            # A new session may have started while we waited for the player.
+            if not self.ducked or self.session_active():
+                return
+            self.ducked = False
+            if self.playing:
+                start, end = self._level(True), self._level(False)
+                levels = [round(start + (end - start) * i / 4) for i in range(1, 5)]
+                if await self._set_levels(levels):
+                    HEALTH.emit("music_unduck")
+                else:
+                    self.ducked = True  # Retry the restore on the next idle check.
 
-    async def _fade(self, start, end, steps=4):
-        levels = [round(start + (end - start) * (i + 1) / steps) for i in range(steps)]
-        script = "; ".join(f"amixer -q cset name=xqmusicvol {v}; sleep 0.05" for v in levels)
+    async def _set_levels(self, levels):
+        script = " && sleep 0.05 && ".join(f"amixer -q cset name=xqmusicvol {v}" for v in levels)
         try:
-            await self.run_shell(script, 3000)
+            result = await self.run_shell(script, 3000)
+            if result.exit_code:
+                raise MusicError(f"amixer exit={result.exit_code}")
+            return True
         except Exception as error:
             print(f"⚠️ 调整音乐音量失败: {error}")
+            return False
 
-    async def watchdog(self, interval=2.0):
-        """A wake word with no conversation after it (or one 小爱同学 took
-        over) leaves no session to end; restore the volume anyway."""
+    async def watchdog(self, interval=1.0):
+        """Reapply the quiet level while listening and recover after a native
+        capture or a wake that did not start a conversation."""
         while True:
             await asyncio.sleep(interval)
-            if self.ducked and self.clock() > self._duck_until and not self.session_active():
+            if not self.ducked:
+                continue
+            if self.session_active():
+                if self.playing:
+                    async with self._lock:
+                        # Never let a delayed refresh undo a completed restore.
+                        if self.ducked and self.playing and self.session_active():
+                            await self._set_levels([self._level(True)])
+            elif self.clock() > self._duck_until:
                 await self.unduck()
