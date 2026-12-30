@@ -17,6 +17,7 @@ from xiaozhi.ref import (
     set_speech_frames,
 )
 from xiaozhi.services.audio.stream import GlobalStream
+from xiaozhi.services.listening_led import ListeningLed
 from xiaozhi.services.protocols.typing import AbortReason, DeviceState, ListeningMode
 from xiaozhi.services.audio.health import HEALTH
 from xiaozhi.utils.base import get_env
@@ -181,6 +182,7 @@ class __EventManager:
         self.session_future = None
         self.state_lock = threading.Lock()
         self._native_listen_until = 0.0
+        self.listening_led = ListeningLed()
         self._exit_prompt_session = None
         # After a barge-in: where the keyword (roughly) ended and where
         # listening starts.
@@ -497,41 +499,45 @@ class __EventManager:
         if not self._is_current_session(session_id):
             return
 
-        # 检查是否有人说话
+        # 等待开口时设备状态仍是 IDLE，但用户此时已经可以说话。
         print(f"🎙️ 等待用户说话: session={session_id} trigger={trigger_step}")
-        if listen_from is None:
-            vad.resume("speech")
-        else:
-            vad.resume("speech", since=listen_from)
-        timeout = APP_CONFIG['wakeup']['timeout']
-        step, speech_buffer = await self.wait_next_step(
-            session_id, timeout=min(timeout, 6) if guarded else timeout,
-        )
-        if step == "timeout":
-            await self._end_session(session_id, xiaozhi, speaker, goodbye=not (guarded or local))
-            return
-        if step != Step.on_speech:
-            return
-
-        # 开始说话
-        speech_end = getattr(vad, "read_position", None)
-        if listen_from is not None and keyword_at is not None and speech_end is not None:
-            speech_buffer = self._with_lookback(speech_buffer, speech_end, listen_from, keyword_at)
-        set_speech_frames(speech_buffer)
-        if speech_end is None:
-            codec.input_stream.start_stream()  # 开启录音
-        else:
-            # After a barge-in the VAD is still catching up with the replayed
-            # audio when it hears speech; continuing from "now" lost 0.2-0.35 s
-            # ("宁波市中心" became "播中心"). Continue where it stopped reading.
-            codec.input_stream.start_stream(since=speech_end)
-        await xiaozhi.protocol.send_start_listening(ListeningMode.MANUAL)
-        xiaozhi.set_device_state(DeviceState.LISTENING)
-
-        # 等待说话结束
-        vad.resume("silence")
         limit = 10 if guarded else (30 if local else None)
-        step, _ = await self.wait_next_step(session_id, timeout=limit)
+        self.listening_led.start(speaker, session_id)
+        try:
+            if listen_from is None:
+                vad.resume("speech")
+            else:
+                vad.resume("speech", since=listen_from)
+            timeout = APP_CONFIG['wakeup']['timeout']
+            step, speech_buffer = await self.wait_next_step(
+                session_id, timeout=min(timeout, 6) if guarded else timeout,
+            )
+            heard_speech = step == Step.on_speech
+            if heard_speech:
+                speech_end = getattr(vad, "read_position", None)
+                if listen_from is not None and keyword_at is not None and speech_end is not None:
+                    speech_buffer = self._with_lookback(speech_buffer, speech_end, listen_from, keyword_at)
+                set_speech_frames(speech_buffer)
+                if speech_end is None:
+                    codec.input_stream.start_stream()  # 开启录音
+                else:
+                    # After a barge-in the VAD is still catching up with the replayed
+                    # audio when it hears speech; continuing from "now" lost 0.2-0.35 s
+                    # ("宁波市中心" became "播中心"). Continue where it stopped reading.
+                    codec.input_stream.start_stream(since=speech_end)
+                await xiaozhi.protocol.send_start_listening(ListeningMode.MANUAL)
+                xiaozhi.set_device_state(DeviceState.LISTENING)
+
+                # 等待说话结束
+                vad.resume("silence")
+                step, _ = await self.wait_next_step(session_id, timeout=limit)
+        finally:
+            self.listening_led.stop(session_id, native=self.current_step == Step.on_interrupt)
+
+        if not heard_speech:
+            if step == "timeout":
+                await self._end_session(session_id, xiaozhi, speaker, goodbye=not (guarded or local))
+            return
         if step == 'timeout' and limit is not None:
             # Continuous background playback is not a command. Discard, don't transcribe.
             xiaozhi.set_device_state(DeviceState.IDLE)

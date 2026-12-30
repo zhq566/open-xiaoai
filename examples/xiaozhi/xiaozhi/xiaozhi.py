@@ -128,6 +128,9 @@ class XiaoZhi:
                 EventManager.session_active, EventManager.request_end_after_reply,
                 APP_CONFIG.get("wakeup", {}).get("keywords", ()),
             )
+        else:
+            # 手动按住说话不经过自动唤醒会话，按键回调也可能在 GUI 线程。
+            self.on_state_changed(self._manual_listening_led)
 
         # 启动 GUI
         self._initialize_display()
@@ -396,9 +399,17 @@ class XiaoZhi:
 
     async def _on_audio_channel_closed(self):
         """音频通道关闭回调"""
+        EventManager.listening_led.stop()
         await self.abort_tts_output()
         self.set_device_state(DeviceState.IDLE)
         self.audio_codec.stop_streams()
+
+    def _manual_listening_led(self, state):
+        led = EventManager.listening_led
+        if state == DeviceState.LISTENING:
+            self.loop.call_soon_threadsafe(led.start, XiaoAI.speaker, 'manual')
+        else:
+            self.loop.call_soon_threadsafe(led.stop, 'manual')
 
     def set_device_state(self, state):
         """设置设备状态"""
@@ -546,9 +557,10 @@ class XiaoZhi:
         self.running = False
 
         if self.loop and self.loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(
-                self.abort_tts_output(), self.loop
-            )
+            async def stop_output():
+                await asyncio.gather(self.abort_tts_output(), EventManager.listening_led.close())
+
+            future = asyncio.run_coroutine_threadsafe(stop_output(), self.loop)
             try:
                 future.result(timeout=2)
             except Exception:
