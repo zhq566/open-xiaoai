@@ -79,7 +79,7 @@ _MUSIC_WORDS = re.compile(r"歌|曲|音乐|专辑")
 
 @dataclass
 class Intent:
-    """action: play, stop, next, prev, resume, now_playing, mode or library.
+    """action: play, daily, stop, next, prev, resume, now_playing, mode or library.
 
     library: mode is count ("曲库有多少首歌"), artists ("有哪些歌手"), has
     ("有没有周杰伦的歌") or artist_count ("陈奕迅有几首歌"); now_playing with
@@ -118,6 +118,11 @@ _PLATFORM = r'网易云(?:音乐)?'
 _PLATFORM_BEFORE = re.compile(rf'^(?:在|用|从)?{_PLATFORM}(?:里|上)?(?=播放|播一下|放一首|放首|听一下)')
 _PLATFORM_AFTER = re.compile(rf'^{_PLATFORM}(?:里|上)?(?:的)?(?=.+)')
 _FRAGMENT = re.compile(rf'(?:{_PLATFORM}|音乐)的([一-鿿]{{2,18}})')
+# Match a complete playlist request, not “播放林雪的每日推荐” or “播放一首每日推荐”.
+_DAILY = re.compile(
+    rf'(?:(?:在|用|从)?{_PLATFORM}(?:里|上)?)?(?:我想|我要|想)?(?:播放|播|放|听|来)(?:一下)?'
+    rf'(?:{_PLATFORM}(?:里|上)?的?)?(?:我的)?(?:歌单)?(?:每日推荐|今日推荐|日推)(?:的?歌单|歌曲|音乐)?'
+)
 
 
 SOUNDTRACK = re.compile(r'(?:主题曲|片头曲|片尾曲|插曲)$')
@@ -167,6 +172,8 @@ def parse(text, names=()):
         return Intent("stop", explicit=True)
     if _STOP_BARE.fullmatch(t):
         return Intent("stop")
+    if _DAILY.fullmatch(t):
+        return Intent('daily', query='每日推荐', explicit=True, music=True)
     switch = _SWITCH.fullmatch(t)
     if switch:
         query, singer = _query(switch.group("rest"))

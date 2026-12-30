@@ -73,14 +73,41 @@ class SongloftClient:
         except (requests.RequestException, ValueError):
             return '未能读取音箱状态，请检查智能音箱插件。'
 
+    def daily_first(self):
+        """Read today's authorized list, without refreshing it or requesting media."""
+        with self._request('GET', f'/jsplugin/{NETEASE}/manage', timeout=(1, 3)) as response:
+            if response.status_code in (401, 403):
+                raise PermissionError
+            if response.status_code != 200:
+                raise ValueError
+            data = response.json()
+        daily = data.get('netease') if isinstance(data, dict) else None
+        if not isinstance(daily, dict):
+            raise ValueError
+        if daily.get('authorized') is not True:
+            raise PermissionError
+        songs = daily.get('songs')
+        if (daily.get('issue') or not data.get('day') or daily.get('date') != data['day']
+                or not isinstance(songs, list) or not songs):
+            return None
+        first = _live_track(0, songs[0])
+        return first if first.speaker_track else None
+
+    def send_daily(self, first):
+        # This is the plugin's recommended queue, NOT a single /netease/play.
+        # Pin its starting row so a changed list cannot silently start elsewhere.
+        return self._submit('/manage/play', {'source': 'netease', 'songId': first.speaker_track['id']})
+
     def send_to_speaker(self, track):
         # Only hand off the selection. No browser target, stream URL, retries or media proxy.
         song = track.speaker_track
         if track.source != LIVE_SOURCE or not song:
             return False, '没有可投放的网易云单曲标识。'
-        path = f'/jsplugin/{NETEASE}/netease/play'
-        with self._request('POST', path, timeout=(1, 4), stream=True,
-                           json={'id': song['id'], 'target': 'speaker', 'track': song}) as response:
+        return self._submit('/netease/play', {'id': song['id'], 'target': 'speaker', 'track': song})
+
+    def _submit(self, endpoint, payload):
+        path = f'/jsplugin/{NETEASE}{endpoint}'
+        with self._request('POST', path, timeout=(1, 4), stream=True, json=payload) as response:
             if response.status_code in (401, 403):
                 return False, '音箱投放未获授权，请检查 Songloft 和网易云登录。'
             if 'application/json' not in response.headers.get('Content-Type', '').lower():
@@ -90,6 +117,8 @@ class SongloftClient:
                 return False, '未收到有效的音箱投放回执。'
             if response.status_code == 200 and data.get('accepted') is True:
                 return True, '已提交播放请求。'
+            if data.get('error') in ('netease_unavailable', 'playlist_track_changed'):
+                return False, '每日推荐不可用或已更新，请重新点播。'
             if data.get('error') == 'speaker_missing':
                 return False, '没有找到 Songloft 已接管的音箱。'
             if data.get('error') == 'speaker_ambiguous':

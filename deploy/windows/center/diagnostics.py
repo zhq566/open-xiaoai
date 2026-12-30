@@ -104,6 +104,10 @@ def health_event(row):
     event = row['event']
     if event == 'music_stop' and row.get('reason') == 'link_timeout':
         return '音箱播放状态超时，已暂停自动续播'
+    if event == 'music_announcement':
+        return '点歌报幕完成' if row.get('ok') is True else '点歌报幕失败，未启动播放'
+    if event == 'music_cast_request' and row.get('daily') is True:
+        return '正在向 Songloft 提交网易云每日推荐歌单'
     if event == 'music_correction':
         method = METHODS.get(str(row.get('method')))
         return '歌名纠错 · ' + method if method else None

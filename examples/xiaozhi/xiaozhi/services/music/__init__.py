@@ -83,7 +83,8 @@ class MusicService:
         history = self.settings.song_history if session and self.settings.voice_recovery else None
         generation = history.begin() if history else None
         trace = {} if history else None
-        reply = self._call(self.player.command(text, self.names, session, trace=trace))
+        # Local voice may wait for both the spoken introduction and the player.
+        reply = self._call(self.player.command(text, self.names, session, trace=trace), timeout=35 if session else 20)
         if trace and trace.get('query') and reply.get('handled'):
             history.diagnostic(text, trace['query'])
             history.record(generation, text, trace, reply)
@@ -96,6 +97,10 @@ class MusicService:
         intent = parse(text, self.names)
         if not intent or intent.action == 'play':
             intent = voice_song(text, self.names, soundtracks=bool(self.settings.rewrite_song)) or intent
+        if intent and intent.action == 'daily':
+            message = ('将通过 Songloft 投放网易云每日推荐歌单，模拟不播放。' if self.library.speaker_cast
+                       else '请先启用网易云实时检索和音箱投放。')
+            return dict(query='每日推荐', kind='daily', result=message)
         if intent and intent.action == 'confirm_title':
             return dict(query=intent.query, result='语句不完整，需要先确认播放才会检索。')
         if not intent or intent.action != 'play' or not intent.query or not intent.explicit:
@@ -181,7 +186,7 @@ class MusicService:
                 return dict(accepted=False, say='投放选择已失效，请重新搜索。')
             _, _, query, track = self._preview
             self._preview = None  # Consume before any device or plugin I/O, including on timeouts.
-        return self._call(self.player.confirm_cast(query, track))
+        return self._call(self.player.confirm_cast(query, track, panel=True))
 
     def search(self, query, limit=10, *, panel=False):
         if self.settings.backend == 'songloft' and self.settings.voice_recovery:
@@ -230,6 +235,17 @@ class MusicService:
         # Once listening starts the session itself controls the quiet window.
         await self.player.duck(hold=False)
 
+    async def announce(self, text):
+        from xiaozhi.ref import get_kws, get_speaker
+        if not self.player.session_active():
+            return False
+        kws = get_kws()
+        kws.pause()
+        try:
+            return await get_speaker().play(text=text, timeout=9000)
+        finally:
+            kws.resume(reason='music_announcement')
+
     async def on_session_end(self):
         # An exit cancelled by a new conversation must not bring the music back.
         if not self.player.session_active():
@@ -253,6 +269,8 @@ def start_music(config, loop, run_shell, session_active, end_after_reply, names=
     except ValueError:
         print("⚠️ 请检查音乐后端地址、自有 WebDAV 来源和 SONGLOFT_TOKEN，不启用音乐")
         return None
+    if settings.voice_recovery:
+        service.player.announce = service.announce
     set_music(service)
     service.start()
     return service

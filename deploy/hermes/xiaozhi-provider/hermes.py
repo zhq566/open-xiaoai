@@ -756,7 +756,9 @@ class MusicShortcut:
         if self.url == 'http://127.0.0.1:4400' and session_id:
             body['voice_session'] = session_id
         try:
-            resp = self.client.post(f"{self.url}/music/command", json=body, timeout=self.timeout)
+            # Local voice waits for the bridge to finish announcing the title before playback.
+            timeout = max(self.timeout, 36.0) if 'voice_session' in body else self.timeout
+            resp = self.client.post(f"{self.url}/music/command", json=body, timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:

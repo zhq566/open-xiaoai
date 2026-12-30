@@ -7,7 +7,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -39,6 +39,11 @@ class FakeSongloft(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.calls.append((self.command, self.path))
+        if self.path == '/sub/api/v1/jsplugin/daily-recommendation/manage/play':
+            if self.headers.get('Authorization') != 'Bearer test-only':
+                return self.reply(401, b'{}')
+            self.server.daily_casts.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            return self.reply(self.server.cast_status, json.dumps(self.server.cast_result).encode())
         if self.path == '/sub/api/v1/jsplugin/daily-recommendation/netease/play':
             if self.headers.get('Authorization') != 'Bearer test-only':
                 return self.reply(401, b'{}')
@@ -63,6 +68,8 @@ class FakeSongloft(BaseHTTPRequestHandler):
             return self.reply(200, b'{"version":"2.13.17"}')
         if self.headers.get("Authorization") != "Bearer test-only":
             return self.reply(401, b"denied")
+        if url.path == '/sub/api/v1/jsplugin/daily-recommendation/manage':
+            return self.reply(200, json.dumps(self.server.daily).encode())
         if url.path == '/sub/api/v1/media-players':
             return self.reply(200, json.dumps({'devices': self.server.devices}).encode())
         if url.path == "/sub/api/v1/playlists":
@@ -106,6 +113,10 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.host.queries = []
         self.host.search_status = 200
         self.host.casts = []
+        self.host.daily_casts = []
+        self.host.daily = dict(day='today', netease=dict(authorized=True, date='today', songs=[
+            dict(id=17, sourceId=912, title='晴空', artist='林雪', url='private'),
+            dict(id=18, title='远方', artist='云山')]))
         self.host.cast_status = 200
         self.host.cast_result = {'accepted': True, 'speaker': 'private-device'}
         self.host.devices = [{'type': 'speaker', 'available': True}]
@@ -255,6 +266,75 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
                                             albumId=33, vip=True, duration=90.5, cover='private-cover')
         self.enable_live()
         return self.service.player
+
+    async def test_daily_requests_use_recommended_queue_not_song_search(self):
+        from xiaozhi.services.music.intent import parse
+        p = self.enable_cast()
+        for phrase in ('播放今日推荐。', '播放每日推荐', '我想播放网易云的“每日推荐”歌单',
+                       '播放网易云音乐每日推荐', '用网易云播放日推', '我想听网易云的每日推荐'):
+            with self.subTest(phrase=phrase):
+                reply = await p.command(phrase, session='local')
+                self.assertTrue(reply['accepted'])
+                self.assertEqual(reply['say'], '为你播放网易云每日推荐，第一首是“林雪”的“晴空”。')
+                self.assertEqual(self.host.daily_casts.pop(), {'source': 'netease', 'songId': 17})
+        self.assertFalse(self.host.casts or self.host.queries or self.scripts or p.pending or p.queue)
+        for phrase in ('播放林雪的每日推荐', '播放一首今日推荐', '播放每日推荐这首歌'):
+            self.assertEqual(parse(phrase).action, 'play')
+        self.assertIsNone(parse('今天有什么推荐'))
+
+    async def test_daily_requires_voice_permission_fresh_list_and_one_speaker(self):
+        p = self.enable_cast()
+        self.host.calls.clear()
+        self.assertEqual(self.service.simulate('播放每日推荐')['kind'], 'daily')
+        self.assertIn('投放', (await p.command('播放每日推荐'))['say'])
+        self.lib.speaker_cast = False
+        self.assertIn('投放', (await p.command('播放今日推荐', session='A'))['say'])
+        self.lib.speaker_cast = True
+        self.assertFalse(self.host.calls)
+        for overrides in (dict(authorized=False), dict(date='yesterday'), dict(songs=[]),
+                          dict(songs=[None]), dict(songs=[dict(id=0, title='晴空', artist='林雪')])):
+            with patch.dict(self.host.daily['netease'], overrides):
+                reply = await p.command('播放每日推荐', session='A')
+                self.assertTrue(reply['handled'] and reply['end'] and reply['say'])
+        self.host.devices *= 2
+        self.assertIn('不唯一', (await p.command('播放每日推荐', session='A'))['say'])
+        self.assertFalse(self.host.daily_casts or self.host.casts or self.host.queries or p.queue)
+
+    async def test_intro_finishes_before_voice_playback_and_no_duplicate_reply(self):
+        p = self.enable_cast()
+        p.announce = self.service.announce
+        p.session_active = lambda: True
+        kws = Mock()
+        calls = []
+
+        async def speak(*, text, timeout):
+            calls.append((text, len(self.host.daily_casts), len(self.host.casts), p.playing))
+            await asyncio.sleep(0)
+            return True
+
+        with (patch('xiaozhi.ref.get_speaker', return_value=SimpleNamespace(play=speak)),
+              patch('xiaozhi.ref.get_kws', return_value=kws)):
+            for phrase in ('播放每日推荐', '播放帕莎女孩', '播放晴空'):
+                reply = await asyncio.to_thread(self.service.command, phrase, 'A')
+                self.assertEqual(reply['say'], '')
+                self.assertTrue(reply['end'])
+        self.assertEqual(calls, [('为你播放网易云每日推荐，第一首是“林雪”的“晴空”。', 0, 0, False),
+                                 ('为你播放“好烦”的“帕莎女孩”。', 1, 0, False),
+                                 ('为你播放“林雪”的“晴空”。', 1, 1, False)])
+        self.assertTrue(p.playing)
+        self.assertEqual(kws.pause.call_count, 3)
+        self.assertEqual(kws.resume.call_count, 3)
+
+    async def test_failed_or_interrupted_announcement_never_starts_playback(self):
+        p = self.enable_cast()
+        p.session_active = lambda: True
+        p.announce = AsyncMock(return_value=False)
+        for phrase in ('播放每日推荐', '播放帕莎女孩', '播放晴空'):
+            self.assertIn('未开始播放', (await p.command(phrase, session='A'))['say'])
+        p.announce = AsyncMock(side_effect=lambda text: p.reset_turn() or True)
+        await p.command('播放每日推荐', session='A')
+        await p.command('播放晴空', session='A')
+        self.assertFalse(self.host.casts or self.host.daily_casts or p.queue or self.scripts)
 
     async def test_cast_only_explicit_local_voice_and_no_media(self):
         p = self.enable_cast()
@@ -433,7 +513,7 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         wait.assert_called_once()
         self.assertTrue(reply['accepted'])
         self.assertEqual(len(self.host.casts), 1)
-        self.assertEqual(reply['say'], '已提交播放请求。')
+        self.assertEqual(reply['say'], '为你播放“好烦”的“帕莎女孩”。')
 
     async def test_refresh_cannot_switch_devices_or_assume_online(self):
         p = self.enable_cast()

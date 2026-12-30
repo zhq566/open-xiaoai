@@ -151,6 +151,12 @@ class DiagnosticTests(unittest.TestCase):
         self.proc.create_time.return_value = time.time()
         self.assertEqual(self.view.read(ticket), dict(remaining=0))
 
+    def test_music_announcement_and_daily_cast_have_distinct_safe_labels(self):
+        self.assertEqual(d.health_event(dict(event='music_announcement', ok=True, title='private')), '点歌报幕完成')
+        self.assertIn('失败', d.health_event(dict(event='music_announcement', ok=False)))
+        self.assertIn('每日推荐歌单', d.health_event(dict(event='music_cast_request', daily=True)))
+        self.assertNotIn('每日推荐', d.health_event(dict(event='music_cast_request')))
+
     def test_music_link_timeout_is_distinct_from_manual_stop(self):
         self.assertIn('暂停自动续播', d.health_event(dict(event='music_stop', reason='link_timeout')))
         self.assertEqual(d.health_event(dict(event='music_stop')), '家庭音乐已停止')
