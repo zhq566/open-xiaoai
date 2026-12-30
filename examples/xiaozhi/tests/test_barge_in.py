@@ -84,6 +84,47 @@ class EchoCancellerTests(unittest.TestCase):
         self.assertGreater(loud.near_end_ratio_db(), quiet.near_end_ratio_db() + 10)
 
 
+    def test_music_tone_to_broadband_attack_does_not_amplify_mic_noise(self):
+        rng = np.random.default_rng(71)
+        n = 32000
+        tone = np.round(7000 * np.sin(2 * np.pi * 220 * np.arange(n) / 16000))
+        ref = np.r_[tone, rng.normal(0, 1000, 16000)]
+        mic = np.r_[np.zeros(20), ref[:-20]] * 0.65 + rng.normal(0, 30, len(ref))
+        levels = []
+        for music in (False, True):
+            aec = SubbandEchoCanceller()
+            aec.process(mic[:n], ref[:n], music=music)
+            out = aec.process(mic[n:], ref[n:], music=music)[aec.delay:]
+            levels.append(power_db(out[:1024]))
+            self.assertLess(power_db(out[-8000:]), power_db(mic[-8000:]) - 20)
+        self.assertLess(levels[1], levels[0] - 5)
+
+    def test_music_ratio_follows_reader_not_later_speech_and_keeps_talker(self):
+        aec = SubbandEchoCanceller()
+        n = 64000
+        ref = np.random.default_rng(81).normal(0, 1500, n)
+        talker = np.zeros(n)
+        talker[-8000:] = speech_like(8000, 82) * 300
+        mic = 0.7 * ref + 50 * np.tanh(ref / 1000) + talker
+        out = aec.process(mic, ref, music=True, position=50000)
+        end = 50000 + n
+        self.assertLess(aec.near_end_ratio_db(music=True, end=end - 8000), -23)
+        self.assertGreater(aec.near_end_ratio_db(music=True, end=end), -20)
+        self.assertIsNone(aec.near_end_ratio_db(music=True, end=end - 32000))
+        self.assertIsNone(aec.near_end_ratio_db(music=True, end=end + 1))
+        self.assertLess(abs(power_db(out[-6000:]) - power_db(talker[-6000-aec.delay:-aec.delay])), 1)
+        aec.process(mic[:1440], ref[:1440], music=False)
+        self.assertIsNone(aec.near_end_ratio_db(music=True))
+
+    def test_music_dither_does_not_train_or_supply_echo_evidence(self):
+        aec = SubbandEchoCanceller()
+        mic = speech_like(12000, 90) * 250
+        out = aec.process(mic, np.ones_like(mic), music=True)
+        self.assertEqual(aec.frames, 0)
+        np.testing.assert_allclose(out[aec.delay:], mic[:-aec.delay], atol=1e-6)
+        self.assertIsNone(aec.near_end_ratio_db(music=True))
+
+
 class PrerollStreamTests(unittest.TestCase):
     def setUp(self):
         self.saved = (dict(GlobalStream.readers), GlobalStream.samples, bytes(GlobalStream._history))
@@ -308,7 +349,45 @@ class KWSDuringPlaybackTests(unittest.IsolatedAsyncioTestCase):
             wakeup.assert_awaited_once_with("你好小七", "kws")
 
 
+    async def test_music_residue_is_checked_before_waking_and_ducking(self):
+        self.state.device_state = DeviceState.IDLE
+        measure = Mock(side_effect=[-29.0, -12.0, None, -29.0])
+        with (
+            patch('xiaozhi.services.audio.kws.get_xiaoai', return_value=SimpleNamespace(music_near_end_db=measure)),
+            patch('xiaozhi.services.audio.kws.EventManager.wakeup', new=AsyncMock()) as wakeup,
+            patch.dict(event_module.APP_CONFIG['music'], {'voice_recovery': True}),
+            patch.dict(event_module.APP_CONFIG['barge_in'], {'music_wake_min_db': -20}),
+            patch('xiaozhi.services.audio.kws.HEALTH') as health,
+        ):
+            await self.kws._dispatch_wakeup('你好小七', self.kws._revision, 12345)
+            measure.assert_called_once_with(12345, wake=True)
+            health.emit.assert_called_once_with('music_wake_check', near_end_db=-29.0, rejected=True)
+            wakeup.assert_not_awaited()
+            for position in (23456, 34567, 45678):
+                if position == 45678:
+                    event_module.APP_CONFIG['barge_in']['music_wake_min_db'] = None
+                await self.kws._dispatch_wakeup('你好小七', self.kws._revision, position)
+                wakeup.assert_awaited_with('你好小七', 'kws', position)
+
+
 class EchoAwareVADTests(unittest.TestCase):
+    def test_music_vad_rejects_only_confirmed_residue_at_the_frame_end(self):
+        from xiaozhi.services.audio.vad import _VAD
+
+        measure = Mock(side_effect=[-30, -12, None])
+        bridge = SimpleNamespace(echo_until=10000, music_near_end_db=measure)
+        with patch('xiaozhi.services.audio.vad.set_vad'), patch('xiaozhi.services.audio.vad.get_xiaoai', return_value=bridge):
+            vad = _VAD()
+            self.assertFalse(vad.is_speech(0.5, 1024))
+            measure.assert_not_called()
+            self.assertFalse(vad.is_speech(0.99, 1024))
+            measure.assert_called_once_with(1536)
+            self.assertTrue(vad.is_speech(0.99, 1536))
+            self.assertTrue(vad.is_speech(0.99, 2048))
+            vad.music_min_db = None
+            self.assertTrue(vad.is_speech(0.99, 2560))
+            self.assertEqual(measure.call_count, 3)
+
     def test_frames_that_may_hold_echo_need_the_higher_threshold(self):
         from xiaozhi.services.audio.vad import _VAD
 
@@ -360,14 +439,16 @@ class EchoPacketTests(unittest.TestCase):
         frames = np.zeros((1440, 2), dtype="<i2")
         frames[:, 0] = 100
         meta = {"capture_id": "c", "seq": 1, "sample_start": 0, "samples": 1440, "layout": "mic_ref"}
-        with patch("xiaozhi.xiaoai.GlobalStream") as stream, patch("xiaozhi.xiaoai.HEALTH"):
+        stream = SimpleNamespace(samples=0, input=Mock())
+        with patch("xiaozhi.xiaoai.GlobalStream", stream), patch("xiaozhi.xiaoai.HEALTH"):
             XiaoAI.on_input_packet((frames.tobytes(), json.dumps(meta)))
-        fed = stream.input.call_args.args[0]
-        self.assertEqual(len(fed), 1440 * 2)
-        self.assertTrue(XiaoAI.echo_reference_live())
-        # Once the canceller's delay has passed, the mic comes through at the configured gain.
-        with patch("xiaozhi.xiaoai.GlobalStream") as stream, patch("xiaozhi.xiaoai.HEALTH"):
+            fed = stream.input.call_args.args[0]
+            self.assertEqual(len(fed), 1440 * 2)
+            self.assertTrue(XiaoAI.echo_reference_live())
+            # Once the canceller's delay has passed, the mic comes through at the configured gain.
+            stream.samples += len(frames)
             XiaoAI.on_input_packet((frames.tobytes(), json.dumps({**meta, "seq": 2})))
+            self.assertEqual(XiaoAI.echo.recent_end, 2 * len(frames))
         out = np.frombuffer(stream.input.call_args.args[0], dtype="<i2")
         self.assertEqual(int(out[-1]), int(round(100 * XiaoAI.echo_gain)))
 
@@ -384,8 +465,89 @@ class EchoPacketTests(unittest.TestCase):
             XiaoAI.on_input_packet((frames.tobytes(), json.dumps(meta)))
             self.assertEqual(XiaoAI.echo_until, -1)  # nothing played
             frames[100, 1] = 5
+            stream.samples += len(frames)
             XiaoAI.on_input_packet((frames.tobytes(), json.dumps({**meta, "seq": 2})))
-        self.assertEqual(XiaoAI.echo_until, 16000 + 1440 + XiaoAI.echo.delay + 300 * 16)
+        self.assertEqual(XiaoAI.echo_until, 16000 + 2 * 1440 + XiaoAI.echo.delay + 300 * 16)
+
+    def test_music_gain_limits_attacks_and_recovers_across_packets(self):
+        from xiaozhi.xiaoai import XiaoAI
+
+        samples = np.full(10000, 100.0)
+        samples[100] = -3000
+        with patch.multiple(XiaoAI, echo=SubbandEchoCanceller(), echo_gain=64, _music_peak=0):
+            gain = XiaoAI._input_gain(samples, 0.9)
+            self.assertLessEqual(np.max(abs(samples * gain)), 32767 * 0.9 + 1e-6)
+            self.assertEqual(gain[0], 64)
+            self.assertLess(gain[101], 11)
+            self.assertEqual(gain[-1], 64)
+            self.assertEqual(XiaoAI._input_gain(samples, None), 64)
+            split = np.concatenate([XiaoAI._input_gain(part, 0.9) for part in np.split(samples, [101, 1400])])
+            np.testing.assert_allclose(split, gain)
+
+    def test_music_packet_path_and_no_reference_fallback(self):
+        from xiaozhi.xiaoai import XiaoAI
+
+        player = SimpleNamespace(playing=True)
+        state = SimpleNamespace(device_state=DeviceState.IDLE)
+        stream = SimpleNamespace(samples=90000)
+        frames = np.zeros((16000, 2), dtype='<i2')
+        frames[:, 0] = np.random.default_rng(15).normal(0, 1800, len(frames))
+        with (
+            patch.multiple(XiaoAI, echo=None, echo_until=-1, _music_until=-1, _echo_seen=None, echo_gain=64, _music_peak=0),
+            patch('xiaozhi.xiaoai.get_music', return_value=SimpleNamespace(player=player)),
+            patch('xiaozhi.xiaoai.get_xiaozhi', return_value=state),
+            patch('xiaozhi.xiaoai.GlobalStream', stream), patch('xiaozhi.xiaoai.HEALTH') as health,
+            patch.object(XiaoAI.speaker, 'status', 'idle'),
+        ):
+            frames[:, 1] = 1
+            XiaoAI._cancel_echo(frames.tobytes())
+            self.assertEqual(XiaoAI.echo_until, -1)
+            self.assertEqual(health.update.call_args.kwargs['aec_input_gain'], 64)
+            stream.samples += len(frames)
+            frames[:, 1] = frames[:, 0]
+            out = np.frombuffer(XiaoAI._cancel_echo(frames.tobytes()), dtype='<i2')
+            self.assertLessEqual(np.max(abs(out.astype(int))), round(32767 * 0.9))
+            self.assertTrue(health.update.call_args.kwargs['aec_music'])
+            end = stream.samples + len(frames)
+            self.assertLess(XiaoAI.music_near_end_db(end), -23)
+            with patch.object(XiaoAI, 'echo_reference_live', return_value=False):
+                self.assertIsNone(XiaoAI.music_near_end_db(end))
+            state.device_state = DeviceState.SPEAKING
+            self.assertFalse(XiaoAI._music_playing())
+            state.device_state = DeviceState.IDLE
+            player.playing = False
+            player.recent_cast = object()
+            self.assertFalse(XiaoAI._music_playing())
+            XiaoAI.speaker.status = 'playing'
+            self.assertTrue(XiaoAI._music_playing())
+            player.cast_paused = True
+            self.assertFalse(XiaoAI._music_playing())
+
+    def test_music_tail_is_limited_until_expiry_and_not_replayed_after_a_gap(self):
+        from xiaozhi.xiaoai import XiaoAI
+
+        stream = SimpleNamespace(samples=0)
+        frames = np.zeros((1440, 2), dtype='<i2')
+        frames[:, 0] = 1200
+        frames[:256, 1] = np.arange(256)
+        with (
+            patch.multiple(XiaoAI, echo=None, echo_until=-1, _music_until=-1, _echo_seen=None, echo_gain=64, _music_peak=0),
+            patch.object(XiaoAI, '_music_playing', side_effect=[True, False, False]),
+            patch('xiaozhi.xiaoai.GlobalStream', stream), patch('xiaozhi.xiaoai.HEALTH'),
+        ):
+            XiaoAI._cancel_echo(frames.tobytes())
+            stream.samples += len(frames)
+            tail = np.zeros((8000, 2), dtype='<i2')
+            tail[:, 0] = 1200
+            out = np.frombuffer(XiaoAI._cancel_echo(tail.tobytes()), dtype='<i2')
+            stop = XiaoAI._music_until - stream.samples
+            self.assertEqual(stop, XiaoAI.echo.delay + 4800)
+            self.assertLessEqual(np.max(abs(out[:stop].astype(int))), round(32767 * 0.9))
+            self.assertEqual(out[stop], 32767)
+            stream.samples += len(tail) + 1600  # intervening mono input
+            out = np.frombuffer(XiaoAI._cancel_echo(np.zeros_like(frames).tobytes()), dtype='<i2')
+            self.assertFalse(out.any())
+            self.assertIsNone(XiaoAI.music_near_end_db(stream.samples + len(out)))
 
     def test_mono_packets_pass_through(self):
         from xiaozhi.xiaoai import XiaoAI

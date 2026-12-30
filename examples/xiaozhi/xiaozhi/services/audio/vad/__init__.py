@@ -39,6 +39,7 @@ class _VAD:
         # ~1.0. Frames that may hold that residue need the higher threshold.
         echo = APP_CONFIG.get("barge_in", {}).get("echo_vad_threshold")
         self.echo_threshold = self.threshold if echo is None else echo
+        self.music_min_db = APP_CONFIG.get('barge_in', {}).get('music_vad_min_db', -23)
 
         # 状态变量
         self.paused = True
@@ -170,6 +171,15 @@ class _VAD:
             threshold = max(threshold, 0.65)
         return threshold
 
+    def is_speech(self, probability, position):
+        if probability < self.frame_threshold(position):
+            return False
+        if self.music_min_db is None or position is None:
+            return True
+        measure = getattr(get_xiaoai(), 'music_near_end_db', None)
+        ratio = measure(position + self.frame_size) if measure else None
+        return ratio is None or ratio >= self.music_min_db
+
     def required_silence(self):
         """Silence (ms) that ends the current utterance."""
         # on_speech fired after min_speech_duration of speech, so count it too.
@@ -232,8 +242,7 @@ class _VAD:
 
             # 检测是否是语音
             speech_prob = Silero.vad(frames, self.sample_rate) or 0
-            is_speech = speech_prob >= self.frame_threshold(position)
-            if is_speech:
+            if self.is_speech(speech_prob, position):
                 self._handle_speech_frame(frames)
             else:
                 self._handle_silence_frame(frames)

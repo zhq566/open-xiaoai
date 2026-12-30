@@ -9,7 +9,8 @@ import open_xiaoai_server
 
 from config import APP_CONFIG
 from xiaozhi.event import EventManager
-from xiaozhi.ref import get_music, get_speaker, set_xiaoai
+from xiaozhi.ref import get_music, get_speaker, get_xiaozhi, set_xiaoai
+from xiaozhi.services.protocols.typing import DeviceState
 from xiaozhi.services.audio.aec import SubbandEchoCanceller
 from xiaozhi.services.audio.stream import GlobalStream
 from xiaozhi.services.audio.health import HEALTH
@@ -48,6 +49,8 @@ class XiaoAI:
     echo = None  # SubbandEchoCanceller, created on the first stereo frame
     echo_gain = 1.0
     _echo_seen = None
+    _music_peak = 0.0
+    _music_until = -1  # end of delayed music and room tail in GlobalStream
     # GlobalStream input up to this sample may still carry (cancelled) playback.
     echo_until = -1
 
@@ -88,28 +91,85 @@ class XiaoAI:
         cls._feed_input(data)
 
     @classmethod
+    def _music_playing(cls):
+        # Cast receipts may outlive playback. Only trust a local player or
+        # the speaker's actual media status, never poll it on the audio thread.
+        if getattr(get_xiaozhi(), 'device_state', None) == DeviceState.SPEAKING:
+            return False
+        player = getattr(get_music(), 'player', None)
+        return bool(getattr(player, 'playing', False) or
+                    (cls.speaker.status == 'playing' and not getattr(player, 'cast_paused', False)))
+
+    @classmethod
+    def _input_gain(cls, samples, limit):
+        # Follow the peak with instant attack and a 250 ms decay. Unlike a
+        # per-packet maximum this gives the same result at any packet size.
+        if limit is None or not len(samples):
+            cls._music_peak = 0.0
+            return cls.echo_gain
+        decay = np.exp(-np.arange(1, len(samples) + 1) / (0.25 * cls.echo.sample_rate))
+        peaks = np.maximum.accumulate(np.abs(samples) / decay)
+        peaks = np.maximum(peaks, cls._music_peak) * decay
+        cls._music_peak = float(peaks[-1])
+        return np.minimum(cls.echo_gain, (32767 * limit) / np.maximum(peaks, 1e-9))
+
+    @classmethod
     def _cancel_echo(cls, data):
         """Stereo [mic, playback] S16 in, the microphone without the
         playback out, as mono S16 at the level the rest expects."""
         frames = np.frombuffer(data, dtype="<i2").reshape(-1, 2)
-        if cls.echo is None:
-            settings = APP_CONFIG.get("barge_in", {}).get("echo_canceller", {})
+        settings = APP_CONFIG.get("barge_in", {}).get("echo_canceller", {})
+        position = GlobalStream.samples
+        if cls.echo is None or cls.echo.recent_end != position or not cls.echo_reference_live():
+            # A mono interval or a stalled stream breaks sample alignment.
+            # Never replay a previous capture's buffered audio or decisions.
+            cls._music_peak = 0.0
+            cls._music_until = cls.echo_until = -1
             cls.echo = SubbandEchoCanceller(
                 taps=int(settings.get("taps", 8)),
                 tau_s=float(settings.get("tau_s", 3.0)),
             )
             cls.echo_gain = float(settings.get("output_gain", 64))
-        cleaned = cls.echo.process(frames[:, 0], frames[:, 1]) * cls.echo_gain
+        music = cls._music_playing()
+        cleaned = cls.echo.process(frames[:, 0], frames[:, 1], music=music, position=position)
         cls._echo_seen = time.monotonic()
-        if np.any(frames[:, 1]):
+        if cls.echo.reference_active(frames[:, 1], music):
             # This packet's echo reaches the output one canceller delay later
             # and the room keeps ringing a little after that.
             hangover = int(APP_CONFIG.get("barge_in", {}).get("echo_vad_hangover_ms", 300)) * 16
-            cls.echo_until = GlobalStream.samples + len(frames) + cls.echo.delay + hangover
+            cls.echo_until = position + len(frames) + cls.echo.delay + hangover
+            if music:
+                cls._music_until = cls.echo_until
+        # The player can stop before its last samples leave the canceller.
+        # Limit just that prefix, even if a packet spans the end of the tail.
+        protected = min(len(cleaned), max(0, cls._music_until - position))
+        limit = settings.get('music_peak_limit', 0.9)
+        if limit is None or not 0 < limit <= 1:
+            protected = 0
+        gain = cls._input_gain(cleaned[:protected], limit)
+        # The canceller retains the unscaled signal for near-end decisions.
+        scaled = np.empty_like(cleaned)
+        scaled[:protected] = cleaned[:protected] * gain
+        scaled[protected:] = cleaned[protected:] * cls.echo_gain
+        if protected < len(cleaned):
+            cls._music_peak = 0.0
         reduction = cls.echo.reduction_db()
-        HEALTH.update(aec_ref_active=cls.echo.ref_active,
+        HEALTH.update(aec_ref_active=cls.echo.ref_active, aec_music=music,
+                      aec_input_gain=round(float(np.min(gain)), 2),
                       aec_reduction_db=None if reduction is None else round(reduction, 1))
-        return np.clip(np.round(cleaned), -32768, 32767).astype("<i2").tobytes()
+        return np.clip(np.round(scaled), -32768, 32767).astype("<i2").tobytes()
+
+    @classmethod
+    def music_near_end_db(cls, end, *, wake=False):
+        """Judge only live, music-backed samples, before gain or clipping."""
+        echo = cls.echo
+        if echo is None or end is None or end > cls._music_until or not cls.echo_reference_live():
+            return None
+        if wake:
+            return echo.near_end_ratio_db(music=True, end=end)
+        # Three Silero frames: enough to reject sustained leakage, short
+        # enough to follow speech onset and not delay the end of a command.
+        return echo.near_end_ratio_db(window_s=0.096, slice_s=0.096, music=True, end=end)
 
     @classmethod
     def echo_reference_live(cls):

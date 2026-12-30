@@ -160,10 +160,26 @@ class _KWS:
             HEALTH.emit("kws_stale_hit", revision=revision)
         elif get_xiaozhi().device_state == DeviceState.SPEAKING:
             EventManager.barge_in(text, position)
+        elif self._music_echo(position):
+            # Don't duck or pause playback for a lyric mistaken for a wake.
+            return
         elif position is not None and APP_CONFIG.get('music', {}).get('voice_recovery'):
             await EventManager.wakeup(text, 'kws', position)
         else:
             await EventManager.wakeup(text, "kws")
+
+    @staticmethod
+    def _music_echo(position):
+        measure = getattr(get_xiaoai(), 'music_near_end_db', None)
+        if position is None or not measure:
+            return False
+        ratio = measure(position, wake=True)
+        if ratio is None:
+            return False
+        threshold = APP_CONFIG.get('barge_in', {}).get('music_wake_min_db', -20)
+        rejected = threshold is not None and ratio < threshold
+        HEALTH.emit('music_wake_check', near_end_db=round(ratio, 1), rejected=rejected)
+        return rejected
 
     def on_message(self, text: str, revision: int, position=None):
         asyncio.run_coroutine_threadsafe(
