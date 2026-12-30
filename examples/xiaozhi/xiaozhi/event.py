@@ -347,8 +347,11 @@ class __EventManager:
         )
 
     def on_tts_start(self, session_id):
-        """TTS结束"""
-        self.update_step(Step.on_tts_start)
+        """TTS 开始。服务端的连接 ID 不是本地对话轮次。"""
+        if get_env('CLI'):
+            owner = self._set_step(Step.on_tts_start, ignored_steps=(Step.on_interrupt,))
+            if owner is not None:
+                self.listening_led.advance(owner, 'speaking')
 
     def on_speech(self, speech_buffer: bytes):
         """检测到声音（开始说话"""
@@ -413,6 +416,8 @@ class __EventManager:
 
         if not self._is_current_session(session_id):
             return
+        # 上一轮收到 STT 后协程已经返回，但回答灯仍归它所有。
+        self.listening_led.stop(native=trigger_step == Step.on_interrupt)
         with self.state_lock:
             exit_after_answer, self.exit_after_answer = self.exit_after_answer, False
             # Only the answer to the music request itself ends the conversation;
@@ -503,6 +508,7 @@ class __EventManager:
         print(f"🎙️ 等待用户说话: session={session_id} trigger={trigger_step}")
         limit = 10 if guarded else (30 if local else None)
         self.listening_led.start(speaker, session_id)
+        captured = False
         try:
             if listen_from is None:
                 vad.resume("speech")
@@ -531,8 +537,10 @@ class __EventManager:
                 # 等待说话结束
                 vad.resume("silence")
                 step, _ = await self.wait_next_step(session_id, timeout=limit)
+                captured = step == Step.on_silence
         finally:
-            self.listening_led.stop(session_id, native=self.current_step == Step.on_interrupt)
+            if not captured:
+                self.listening_led.stop(session_id, native=self.current_step == Step.on_interrupt)
 
         if not heard_speech:
             if step == "timeout":
@@ -551,15 +559,20 @@ class __EventManager:
         if step != Step.on_silence:
             return
 
-        # 停止说话
-        await xiaozhi.protocol.send_stop_listening()
-        xiaozhi.set_device_state(DeviceState.IDLE)
+        # 收音结束后切换到原生过渡灯。收到 STT 后由 TTS 或下一轮会话接手。
+        self.listening_led.advance(session_id, 'thinking')
+        try:
+            await xiaozhi.protocol.send_stop_listening()
+            xiaozhi.set_device_state(DeviceState.IDLE)
 
-        # 服务端没识别出内容时不会回复，也就不会再触发 TTS 结束。
-        # 本地网关没有识别结果时直接结束，避免重说提示被麦克风再录进去。
-        step, _ = await self.wait_next_step(
-            session_id, timeout=get_vad_setting("no_reply_timeout", 5)
-        )
+            # 服务端没识别出内容时不会回复，也就不会再触发 TTS 结束。
+            # 本地网关没有识别结果时直接结束，避免重说提示被麦克风再录进去。
+            step, _ = await self.wait_next_step(
+                session_id, timeout=get_vad_setting("no_reply_timeout", 5)
+            )
+        finally:
+            if step not in (Step.on_stt, Step.on_tts_start):
+                self.listening_led.stop(session_id, native=self.current_step == Step.on_interrupt)
         if step != "timeout":
             return
         if guarded or local:
@@ -679,19 +692,25 @@ class __EventManager:
                 self.listen_from = max(0, position - 1600) if self.keyword_at is not None else None
                 self._begin_session(Step.on_music_wake, music_keyword=text if greeting else None)
                 return
-        if await self._wake_prompt(text, source):
+        owner = self.session_id
+        if await self._wake_prompt(text, source) and self._is_current_session(owner):
             self.on_wakeup()
 
-    @staticmethod
-    async def _wake_prompt(text, source):
+    async def _wake_prompt(self, text, source):
         before_wakeup = APP_CONFIG["wakeup"]["before_wakeup"]
+        # 仅本地唤醒在小智循环上执行。原生转入在另一个循环，灯仍由固件控制。
+        owner = object()
         get_kws().pause()  # 暂停 KWS 检测
         try:
+            if source == 'kws':
+                self.listening_led.start(get_speaker(), owner, 'wake')
             return await before_wakeup(get_speaker(), text, source)
         except Exception as error:
             print(f"❌ 唤醒处理失败: {error}")
             return False
         finally:
+            if source == 'kws':
+                self.listening_led.stop(owner, native=self.current_step == Step.on_interrupt)
             get_kws().resume()  # 恢复 KWS 检测
 
 

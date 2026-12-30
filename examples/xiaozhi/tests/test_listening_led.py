@@ -21,7 +21,9 @@ class ListeningLedTests(unittest.IsolatedAsyncioTestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch('xiaozhi.services.listening_led.get_xiaoai', return_value=self.device))
-        stack.enter_context(patch.dict(event.APP_CONFIG['wakeup'], {'listening_led': True, 'local_gateway': True}))
+        stack.enter_context(patch.dict(event.APP_CONFIG['wakeup'], {
+            'listening_led': True, 'dialogue_led': False, 'local_gateway': True,
+        }))
         stack.enter_context(patch.dict(event.APP_CONFIG['vad'], {'tts_end_guard_ms': 0}))
         stack.enter_context(patch.dict(event.APP_CONFIG['barge_in'], {'prompt_tone': ''}))
         stack.enter_context(patch.object(event, 'set_speech_frames'))
@@ -102,6 +104,97 @@ class ListeningLedTests(unittest.IsolatedAsyncioTestCase):
         self.speaker.run_shell.side_effect = [TimeoutError(), SimpleNamespace(exit_code=0)]
         await self.turn(Step.on_wakeup, [Step.on_speech, Step.on_silence, Step.on_stt])
         self.protocol.send_stop_listening.assert_awaited_once()
+
+    def effects(self):
+        return [(action, int(call.args[0].split('effect=', 1)[1].split()[0]))
+                for action, call in zip(self.actions(), self.speaker.run_shell.await_args_list)]
+
+    async def test_native_sequence_and_followup(self):
+        async def greeting(*args):
+            await asyncio.sleep(0)
+            return True
+
+        event.APP_CONFIG['wakeup'].update(dialogue_led=True, before_wakeup=greeting)
+        self.xz.loop = asyncio.get_running_loop()
+        steps = iter([Step.on_speech, Step.on_silence, Step.on_stt, 'timeout'])
+
+        async def wait(*args, **kwargs):
+            await asyncio.sleep(0)
+            return next(steps), b'speech'
+
+        with patch.object(self.manager, 'wait_next_step', wait):
+            await self.manager.wakeup('你好小七', 'kws')
+            await asyncio.wrap_future(self.manager.session_future)
+            self.manager.on_tts_start('server-id')
+            await asyncio.sleep(0)
+            self.manager.on_tts_end('server-id')
+            await asyncio.wrap_future(self.manager.session_future)
+        await self.led.close()
+        self.assertEqual(self.effects(), [(action, effect) for effect in (1, 41, 2, 3, 41)
+                                          for action in ('show', 'shut')])
+        for call in self.speaker.run_shell.await_args_list:
+            command = call.args[0]
+            expected = 'effect=1' if 'effect=41' in command else 'exit 0'
+            self.assertIn('*.LX06) ' + expected + ' ;;', command)
+            self.assertIn('*) exit 0 ;;', command)
+
+    async def test_no_recognition_releases_transition(self):
+        event.APP_CONFIG['wakeup']['dialogue_led'] = True
+        steps = iter([Step.on_speech, Step.on_silence, 'timeout'])
+
+        async def wait(*args, **kwargs):
+            await asyncio.sleep(0)
+            return next(steps), b'speech'
+
+        with patch.object(self.manager, 'wait_next_step', wait):
+            await self.manager._EventManager__start_session(0, Step.on_wakeup)
+        await asyncio.sleep(0)
+        self.manager.on_tts_start('late')
+        await asyncio.sleep(0)
+        self.assertEqual(self.effects(), [('show', 41), ('shut', 41), ('show', 2), ('shut', 2)])
+
+    async def test_native_takeover_during_reply_does_not_shut_native_light(self):
+        event.APP_CONFIG['wakeup']['dialogue_led'] = True
+        self.led.start(self.speaker, 0, 'thinking')
+        self.manager.on_tts_start('reply')
+        await asyncio.sleep(0)
+        owner = self.manager._set_step(Step.on_interrupt, new_session=True)
+        await self.manager._EventManager__start_session(owner, Step.on_interrupt)
+        self.manager.on_tts_start('late')
+        await self.led.close()
+        self.assertEqual(self.manager.current_step, Step.on_interrupt)
+        self.assertEqual(self.effects(), [('show', 3)])
+
+    async def test_slow_switch_cannot_relight_after_barge_in(self):
+        event.APP_CONFIG['wakeup']['dialogue_led'] = True
+        release = asyncio.Event()
+        self.led.start(self.speaker, 1)
+        await asyncio.sleep(0)
+
+        async def slow(*args, **kwargs):
+            await release.wait()
+            return SimpleNamespace(exit_code=0)
+
+        self.speaker.run_shell.side_effect = slow
+        self.led.advance(1, 'thinking')
+        await asyncio.sleep(0)
+        self.led.advance(1, 'speaking')
+        self.led.start(self.speaker, 2)
+        self.led.advance(1, 'speaking')
+        release.set()
+        await asyncio.sleep(0)
+        await self.led.close()
+        self.assertEqual(self.effects(), [('show', 41), ('shut', 41)] * 2)
+
+    async def test_lost_reply_events_have_a_light_only_deadline(self):
+        event.APP_CONFIG['wakeup']['dialogue_led'] = True
+        with patch.dict('xiaozhi.services.listening_led._MAX_SECONDS', thinking=0, speaking=0):
+            for phase in ('thinking', 'speaking'):
+                self.led.start(self.speaker, 1, phase)
+                await asyncio.sleep(0.02)
+                self.assertEqual(self.actions(), ['show', 'shut'])
+                self.speaker.run_shell.reset_mock()
+        self.xz.abort_tts_output.assert_not_awaited()
 
     async def test_disabled_and_pc_mode_do_not_send_commands(self):
         with patch.dict(event.APP_CONFIG['wakeup'], {'listening_led': False}):
