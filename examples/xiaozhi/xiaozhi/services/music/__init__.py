@@ -101,14 +101,18 @@ class MusicService:
             message = ('将通过 Songloft 投放网易云每日推荐歌单，模拟不播放。' if self.library.speaker_cast
                        else '请先启用网易云实时检索和音箱投放。')
             return dict(query='每日推荐', kind='daily', result=message)
+        if intent and intent.action == 'clarify_song':
+            return dict(result='听到了两个点歌请求，请只说一个完整歌名。')
         if intent and intent.action == 'confirm_title':
             return dict(query=intent.query, result='语句不完整，需要先确认播放才会检索。')
         if not intent or intent.action != 'play' or not intent.query or not intent.explicit:
             return dict(result='不是明确的单曲点歌，请输入“播放 + 歌名”或“播放 + 歌手的歌名”。')
         query = intent.query
-        found = self.library.assisted(query, simulation=True)
+        found = self.library.voice_lookup(intent, simulation=True)
         info = dict(query=query, **match_details(found), stages=found.stages)
-        if found.kind in ('track', 'artist'):
+        if found.kind == 'track' and (intent.clipped or found.correction == 'prefix'):
+            reason = '家庭曲库有匹配项，需要确认完整歌名后才会播放。'
+        elif found.kind in ('track', 'artist'):
             reason = '匹配到家庭曲库，优先使用家庭播放器。'
         elif found.kind == 'metadata' and self.library.speaker_cast and found.method != 'artist':
             if found.source == 'netease':

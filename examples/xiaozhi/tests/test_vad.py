@@ -35,6 +35,33 @@ class VADDurationTests(unittest.TestCase):
             self.vad._handle_silence_frame(self.frame)
             on_silence.assert_called_once()
 
+    def test_local_pause_survives_isolated_weak_noise_but_not_real_speech(self):
+        self.vad.target = 'silence'
+        self.vad.filter_weak_restarts = True
+        self.vad.voiced_count = self.vad.sample_rate
+        with patch('xiaozhi.services.audio.vad.EventManager.on_silence') as ended:
+            for _ in range(2):
+                for _ in range(7):
+                    self.vad._handle_silence_frame(self.frame)
+                self.vad._handle_speech_frame(self.frame, 0.21)
+                self.vad._handle_speech_frame(self.frame, 0.28)
+            self.vad._handle_silence_frame(self.frame)
+            ended.assert_not_called()
+            self.vad._handle_silence_frame(self.frame)
+            ended.assert_called_once()
+
+    def test_continuing_quiet_speech_and_strong_syllables_reset_pause(self):
+        self.vad.target = 'silence'
+        for local, probabilities in ((True, [0.2] * 3), (True, [0.8]), (False, [0.2])):
+            self.vad._reset_state()
+            self.vad.filter_weak_restarts = local
+            for _ in range(10):
+                self.vad._handle_silence_frame(self.frame)
+            for probability in probabilities:
+                self.vad._handle_speech_frame(self.frame, probability)
+            self.assertEqual(self.vad.silence_count, 0)
+            self.assertEqual(self.vad.voiced_count, 512 * len(probabilities))
+
     def test_short_utterance_waits_longer_before_ending(self):
         # "啊" and a pause: only min_speech_duration of speech so far.
         self.vad.target = "silence"

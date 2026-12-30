@@ -94,7 +94,7 @@ def suggestions(index, query):
     return result
 
 
-def followup_query(text, previous, library):
+def followup_query(text, previous, library, *, home_only=False):
     """Never send an arbitrary fragment of conversation to a search plugin."""
     if not re.fullmatch('[一-鿿a-zA-Z0-9]{2,40}', text):
         return ''
@@ -111,7 +111,7 @@ def followup_query(text, previous, library):
         return text[4:] if text.startswith('我说的是') else text[3:]
     if text.endswith('唱的') and len(text) > 2:
         return text[:-2] + '的' + title
-    known = library.find(text, shuffle=lambda _: None)
+    known = library.find(text, shuffle=lambda _: None, home_only=home_only)
     if known.method == 'artist':
         return text + '的' + title
     if known.kind in ('track', 'metadata', 'ambiguous') or platform or text in library.corrections:

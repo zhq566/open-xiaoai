@@ -976,6 +976,80 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.scripts)
         self.assertFalse(p.queue)
 
+    async def test_home_qualifier_and_repeated_request_start_only_one_track(self):
+        self.host.songs.append(dict(song(11, '木兰志', ''), format='flac'))
+        player = self.enable_cast()
+        for phrase in ('播放家庭曲库中的木兰志。', '从本地曲库里播放木兰志', '播放曲库里面的木兰志',
+                       '播放家庭曲库中的木兰志。播放家庭曲库中的木兰志。', '播放木兰志播放木兰志'):
+            preview = self.service.simulate(phrase)
+            self.assertEqual((preview['query'], preview['title'], preview['source']), ('木兰志', '木兰志', 'local'))
+            self.assertEqual([s['stage'] for s in preview['stages']], ['home'])
+        with patch.object(player, 'play', new_callable=AsyncMock) as play:
+            result = await player.command('播放家庭曲库中的木兰志，播放木兰志。', session='one')
+            self.assertIn('木兰志', result['say'])
+            play.assert_awaited_once_with([self.lib.by_id['11']])
+        self.assertFalse(self.host.queries or self.host.casts)
+
+    async def test_home_miss_never_sends_to_online_or_model_even_on_followup(self):
+        self.settings.rewrite_song = Mock()
+        player = self.enable_cast()
+        for title in ('远方', '怕伤女孩', '深夜火车', '林雪的星河现场版'):
+            preview = self.service.simulate('播放家庭曲库中的' + title)
+            self.assertEqual([s['stage'] for s in preview['stages']], ['home'])
+            reply = await player.command('播放曲库里的' + title, session='one')
+            self.assertIn('家庭曲库', reply['say'])
+            await player.command('歌名是帕莎女孩', session='one')
+        await player.command('播放家庭曲库里的深夜火车', session='one')
+        await player.command('播放帕莎女孩', session='one')
+        self.settings.rewrite_song.assert_not_called()
+        self.assertFalse(self.host.queries or self.host.casts or self.scripts)
+
+    async def test_short_or_partly_repeated_title_requires_confirmation(self):
+        self.host.songs.append(song(11, '木兰志', ''))
+        player = self.enable_cast()
+        for phrase in ('播放木兰', '播放木兰志播放木兰。', '播放木兰，播放家庭曲库中的木兰志'):
+            preview = self.service.simulate(phrase)
+            self.assertIn('确认', preview['result'])
+            self.assertEqual(preview['title'], '木兰志')
+            reply = await player.command(phrase, session='one')
+            self.assertEqual(reply['say'], '是否播放“木兰志”？')
+            self.assertFalse(player.playing)
+            await player.command('取消', session='one')
+        self.assertEqual(self.service.simulate('播放木兰')['correction'], 'prefix')
+        await player.command('播放木兰', session='one')
+        reply = await player.command('播放家庭曲库中的木兰志', session='one')
+        self.assertTrue(reply['followup'])
+        self.assertFalse(self.host.queries or self.host.casts or self.scripts)
+        await player.command('确认播放', session='one')
+        self.assertEqual(player.current.id, '11')
+
+    async def test_prefix_guardrails_and_conflicting_repetitions(self):
+        self.host.songs.extend([song(11, '木兰志'), song(12, '木兰诗'), song(13, '晴空下'), song(14, '远方人')])
+        player = self.enable_cast()
+        self.assertEqual(self.service.simulate('播放晴空')['title'], '晴空')
+        self.assertEqual(self.service.simulate('播放远方')['source'], 'netease')
+        reply = await player.command('播放木兰志播放星河', session='one')
+        self.assertIn('两个', reply['say'])
+        self.assertFalse(self.host.queries or self.host.casts or self.scripts)
+        self.assertFalse(self.service.simulate('播放家庭曲库里的木兰')['correction'])
+        self.host.songs = [row for row in self.host.songs if row['title'] != '木兰诗']
+        self.lib.scan()
+        self.assertEqual(self.service.simulate('播放木兰')['corrected'], '木兰志')
+        self.service.simulate('用网易云播放木兰')
+        self.assertEqual([item['keyword'] for item in self.host.queries], ['木兰'])
+        await player.command('播放木兰', session='one')
+        self.lib.stale = True
+        self.assertIn('变化', (await player.command('确认', session='one'))['say'])
+        self.assertFalse(self.host.casts or self.scripts)
+
+    async def test_clipped_repeat_cannot_choose_a_missing_song_or_an_artist(self):
+        player = self.enable_cast()
+        for text in ('播放晴空下播放晴空', '播放林雪播放林雪山'):
+            self.assertIn('没听清', self.service.simulate(text)['result'])
+            reply = await player.command(text, session='one')
+            self.assertIn('没听清', reply['say'])
+        self.assertFalse(self.host.queries or self.host.casts or self.scripts or player.pending)
+
     async def test_near_suggestion_requires_confirmation_and_recheck(self):
         self.settings.voice_recovery = True
         self.host.songs.append(song(10, '帕莎女孩'))

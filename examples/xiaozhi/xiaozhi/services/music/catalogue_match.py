@@ -71,6 +71,7 @@ class Index:
         self.base_phonetic = defaultdict(list)
         self.titles = defaultdict(set)
         self.bases = defaultdict(set)
+        self.completions = {}
         for track in tracks:
             artists = {normalize(name) for name in names(track) if normalize(name)}
             for artist in artists:
@@ -82,6 +83,13 @@ class Index:
                 self.phonetic[term].append(track)
             base, version = version_info(track.title)
             self.titles[key(base)].add(track.id)
+            # Only one missing final character, only plain home titles. None
+            # marks competing titles; lookup still checks artist ambiguity.
+            if (track.source in ('local', 'dav') and version == 'plain'
+                    and re.fullmatch('[一-鿿]{3,5}', base)):
+                prefix = base[:-1]
+                if self.completions.setdefault(prefix, base) != base:
+                    self.completions[prefix] = None
             for term in keys(key(base), artists):
                 self.bases[term].add(track.id)
             if version == 'special' or not artists:

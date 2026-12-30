@@ -297,7 +297,7 @@ class SongloftLibrary(MusicLibrary):
                 self.stale = False
             return len(home)
 
-    def find(self, query, shuffle=random.shuffle):
+    def find(self, query, shuffle=random.shuffle, *, home_only=False):
         with self._lock:
             home, online, stale = self._home, self._online, self.stale
             unsupported = self._unsupported
@@ -319,7 +319,7 @@ class SongloftLibrary(MusicLibrary):
             elif stale:
                 found.notice = '家庭曲库同步失败，暂时无法确认这首歌。'
         found.stages.append(_stage(found, 'home', 'stale' if stale and found.kind == 'none' else found.kind))
-        if found.kind != 'none' or found.notice:
+        if found.kind != 'none' or found.notice or home_only:
             return found
         if not self.netease:
             found.stages.append(_stage(found, 'netease', 'disabled'))
@@ -370,7 +370,20 @@ class SongloftLibrary(MusicLibrary):
         HEALTH.emit('music_correction', method='rewrite')
         return checked
 
-    def assisted(self, query, *, model=False, simulation=False, utterance='', current=lambda: True):
+    def voice_lookup(self, intent, *, model=False, simulation=False, utterance='', current=lambda: True):
+        """The simulator and voice player must use the same scope and retry rules."""
+        if intent.clipped:
+            # Never send joined attempts online or guess a version from an incomplete title.
+            found = self.resolve(intent.query, home_only=True)
+            if found.kind == 'track' and found.method == 'exact' and not self.stale:
+                return found
+            return Found('none', stages=found.stages, notice='没听清完整歌名，请只说一次播放加歌名。')
+        return self.assisted(intent.query, model=model, simulation=simulation, utterance=utterance,
+                             current=current, home_only=intent.home_only,
+                             suggest_prefix=(model or simulation) and not intent.platform and intent.mode != 'artist_only')
+
+    def assisted(self, query, *, model=False, simulation=False, utterance='', current=lambda: True,
+                 home_only=False, suggest_prefix=False):
         """Keep local hits and blocking outcomes. Retry at most one validated suggestion."""
         from .correction import near, plain, rewrite, split, suggestions, syllables
         from xiaozhi.services.audio.health import HEALTH
@@ -382,14 +395,24 @@ class SongloftLibrary(MusicLibrary):
                 print(f'🎵 歌名纠错: {query} → {target}')
             return result
 
-        direct = self.find(query, shuffle=lambda _: None)
+        direct = self.find(query, shuffle=lambda _: None, home_only=home_only)
         if direct.kind != 'none' or direct.notice:
             return _trace(direct)
         target = rewrite(query, self.corrections)
         if target != query:
-            return corrected(self.resolve(target), 'dictionary', target)
+            return corrected(self.resolve(target, home_only=home_only), 'dictionary', target)
+        if (suggest_prefix and not self.stale and not any(s.get('reason') for s in direct.stages)
+                and '的' not in query and re.fullmatch('[一-鿿]{2,4}', query)):
+            with self._lock:
+                target = self._home.completions.get(query)
+            if target:
+                candidate = self.find(target, home_only=True)
+                if candidate.kind == 'track' and candidate.method == 'exact':
+                    return corrected(_trace(candidate), 'prefix', target)
         start = time.monotonic()
-        found = self.resolve(query)
+        if home_only:
+            model = False
+        found = _trace(direct) if home_only else self.resolve(query)
         if found.kind != 'none' or found.notice:
             return found
         reasons = {found.reason, *(s.get('reason') for s in found.stages)}
@@ -405,7 +428,7 @@ class SongloftLibrary(MusicLibrary):
             home, online = self._home, self._online
         matched_index = home
         options = suggestions(home, query) if simple else set()
-        if simple and not options:
+        if simple and not options and not home_only:
             matched_index = online
             options = suggestions(online, query)
         method = 'near'
@@ -428,15 +451,15 @@ class SongloftLibrary(MusicLibrary):
             target, method = prefix + proposal, 'model'
         else:
             return found
-        checked = self.resolve(target)
+        checked = self.resolve(target, home_only=home_only)
         if checked.kind == 'track' or (checked.kind == 'metadata' and checked.method != 'artist'):
             return corrected(checked, method, target)
         return checked if checked.notice else found
 
-    def resolve(self, query, shuffle=random.shuffle, *, allow_live=True):
+    def resolve(self, query, shuffle=random.shuffle, *, allow_live=True, home_only=False):
         """Resolve one explicit lookup and emit its redacted trace. Inventory uses find()."""
-        found = self.find(query, shuffle)
-        if found.kind != 'none' or found.notice or not _key(query):
+        found = self.find(query, shuffle, home_only=home_only)
+        if home_only or found.kind != 'none' or found.notice or not _key(query):
             return _trace(found)
         if not self.live_search or not allow_live:
             found.stages.append(_stage(found, LIVE_SOURCE, 'disabled' if not self.live_search else 'skipped'))

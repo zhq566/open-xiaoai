@@ -95,6 +95,10 @@ class Intent:
     music: bool = False
     # play: a bare "播放" also resumes what was stopped.
     resume: bool = False
+    home_only: bool = False
+    # A repeated request with a clipped ending is not safe to play blindly.
+    clipped: bool = False
+    platform: bool = False
 
 
 def clean(text, names=()):
@@ -114,6 +118,9 @@ def clean(text, names=()):
     return t
 
 
+_HOME = r'(?:(?:家庭|本地)(?:曲库|歌库|音乐库)(?:里面|里|中)?的?|(?:曲库|歌库|音乐库)(?:(?:里面|里|中)的?|的))'
+_HOME_BEFORE = re.compile(rf'^(?:在|用|从)?{_HOME}(?=播放|播一下|放一首|放首|听一下)')
+_HOME_AFTER = re.compile(rf'^(?:从|在)?{_HOME}(?=.+)')
 _PLATFORM = r'网易云(?:音乐)?'
 _PLATFORM_BEFORE = re.compile(rf'^(?:在|用|从)?{_PLATFORM}(?:里|上)?(?=播放|播一下|放一首|放首|听一下)')
 _PLATFORM_AFTER = re.compile(rf'^{_PLATFORM}(?:里|上)?(?:的)?(?=.+)')
@@ -152,7 +159,12 @@ def voice_song(text, names=(), *, soundtracks=False):
         return Intent('play', query=title, explicit=True, music=True)
     if title != rest:
         t = t[:match.start('rest')] + title
-    return parse(t) if t != original else None
+    if t != original:
+        intent = parse(t)
+        if intent:
+            intent.platform = True
+        return intent
+    return None
 
 
 def _query(rest):
@@ -217,10 +229,24 @@ def parse(text, names=()):
         return Intent("library", mode="artist_count", query=count.group("q"), music=True)
     if _RANDOM.fullmatch(t):
         return Intent("play", music=True)
-    match = _PLAY.fullmatch(t)
+    command = _HOME_BEFORE.sub('', t)
+    match = _PLAY.fullmatch(command)
     if not match:
         return None
     verb, qty, rest = match.group("verb"), match.group("qty") or "", match.group("rest")
+    home_only = command != t
+    clipped = False
+    # ASR may return two attempts in one turn. Only merge compatible titles,
+    # never discard a different second choice or search the concatenation.
+    parts = rest.split('播放') if verb == '播放' else [rest]
+    titles = [_HOME_AFTER.sub('', part) for part in parts]
+    home_only = home_only or titles != parts
+    rest = max(titles, key=len)
+    if len(parts) > 1:
+        clipped = any(title and title != rest for title in titles)
+        if not rest or (clipped and not all(len(title) >= 2 and rest.startswith(title)
+                                            and len(rest) - len(title) <= 1 for title in titles)):
+            return Intent('clarify_song', music=True)
     if not qty and not rest and verb != "播放":
         return None  # "听", "放": too little to go on ("停一下" is often heard as "听一下")
     if verb == "唱" and not qty:
@@ -234,5 +260,6 @@ def parse(text, names=()):
     # A bare "播放狂飙" may be a show for the TV: only a song word, a singer ("梁静茹的勇气")
     # or 听 makes a miss ours to answer ("曲库里没找到"); otherwise the model gets it.
     music = qty in _SONG_QTY or singer or "的" in query or bool(_MUSIC_WORDS.search(query)) or "听" in verb
-    return Intent("play", query=query, strict=not (explicit or qty), music=music, explicit=explicit,
-                  mode='artist_only' if singer else '')
+    return Intent("play", query=query, strict=not (explicit or qty or home_only), music=music or home_only,
+                  explicit=explicit or home_only, mode='artist_only' if singer else '',
+                  home_only=home_only, clipped=clipped)

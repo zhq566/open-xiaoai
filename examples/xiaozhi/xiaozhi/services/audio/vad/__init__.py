@@ -29,6 +29,7 @@ class _VAD:
         self.threshold = config.get("threshold", 0.01)
         self.min_speech_duration = config.get("min_speech_duration", 250)
         self.min_silence_duration = config.get("min_silence_duration", 500)
+        self.filter_weak_restarts = APP_CONFIG.get('wakeup', {}).get('local_gateway') is True
         # A very short utterance ("啊", "嗯"...) is usually followed by the real
         # sentence after a pause, so it needs a longer silence before the turn
         # ends. Normal-length speech keeps min_silence_duration.
@@ -113,27 +114,34 @@ class _VAD:
         else:
             self.stream.start_stream(since)
 
-    def _handle_speech_frame(self, frames):
+    def _handle_speech_frame(self, frames, probability=1.0):
         """处理语音帧"""
-        self.speech_count += frame_sample_count(frames)
-        self.silence_count = 0
-        if self.target == "silence":
-            self.voiced_count += frame_sample_count(frames)
+        samples = frame_sample_count(frames)
+        self.speech_count += samples
+        if self.target == 'silence':
+            # After 160 ms of quiet, don't let one or two weak frames restart
+            # the entire wait. Defer the endpoint until a real silent frame.
+            if (self.filter_weak_restarts and self.silence_count >= self.sample_rate * 0.160
+                    and probability < 0.5 and self.speech_count <= 2 * self.frame_size):
+                return
+            self.voiced_count += self.speech_count if self.silence_count else samples
+            self.silence_count = 0
+            # The codec streams this part already; don't copy the utterance on every frame.
+            return
 
-        if self.target == "speech":
-            if not self.speech_frames:
-                # 加入静音片段（潜在的语音片段）
-                self.speech_frames.extend(self.silence_frames)
+        self.silence_count = 0
+        if not self.speech_frames:
+            # 加入静音片段（潜在的语音片段）
+            self.speech_frames.extend(self.silence_frames)
 
         # 加入语音片段
         self.speech_frames.extend(frames)
-
-        speech_bytes = bytes(self.speech_frames)
 
         if (
             self.target == "speech"
             and self.speech_count > self.min_speech_duration * self.sample_rate / 1000
         ):
+            speech_bytes = bytes(self.speech_frames)
             self.pause()
             EventManager.on_speech(speech_bytes)
 
@@ -243,7 +251,7 @@ class _VAD:
             # 检测是否是语音
             speech_prob = Silero.vad(frames, self.sample_rate) or 0
             if self.is_speech(speech_prob, position):
-                self._handle_speech_frame(frames)
+                self._handle_speech_frame(frames, speech_prob)
             else:
                 self._handle_silence_frame(frames)
 

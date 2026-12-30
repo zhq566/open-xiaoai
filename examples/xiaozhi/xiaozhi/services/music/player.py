@@ -299,14 +299,14 @@ class MusicPlayer:
     def awaiting(self):
         return bool(self.pending and self.clock() < self.pending[0])
 
-    def _ask(self, session, query, message, track=None):
-        self.pending = (self.clock() + 20, session, query, track)
+    def _ask(self, session, query, message, track=None, *, home_only=False):
+        self.pending = (self.clock() + 20, session, query, track, home_only)
         HEALTH.emit('music_followup', confirm=track is not None)
         return dict(handled=True, say=message, end=False, followup=True, playable=False)
 
-    def _ask_track(self, session, query, track):
+    def _ask_track(self, session, query, track, *, home_only=False):
         artist = f'“{track.artist}”的' if track.artist else ''
-        return self._ask(session, query, f'是否播放{artist}“{track.title}”？', track)
+        return self._ask(session, query, f'是否播放{artist}“{track.title}”？', track, home_only=home_only)
 
     @staticmethod
     def _announcement(track, daily=False):
@@ -411,8 +411,8 @@ class MusicPlayer:
         query = intent.query
         try:
             def lookup():
-                found = self.library.assisted(query, model=bool(session), utterance=utterance,
-                                              current=lambda: turn == self._turn)
+                found = self.library.voice_lookup(intent, model=bool(session), utterance=utterance,
+                                                  current=lambda: turn == self._turn)
                 return self.library.for_cast(found) if session and turn == self._turn else found
 
             found = await asyncio.wait_for(asyncio.to_thread(lookup), 10)
@@ -423,8 +423,9 @@ class MusicPlayer:
         if trace is not None:
             trace.update(match_details(found), kind=found.kind, result='未播放')
         if found.kind == 'track':
-            if found.correction in ('near', 'model', 'rewrite') or previous:
-                return self._ask_track(session, found.corrected_query or query, found.tracks[0])
+            if intent.clipped or found.correction in ('prefix', 'near', 'model', 'rewrite') or previous:
+                return self._ask_track(session, found.corrected_query or query, found.tracks[0],
+                                       home_only=intent.home_only)
             return await self.play_found(found, trace, voice=bool(session))
         if (session and found.kind == 'metadata' and found.source == 'netease_live'
                 and found.method != 'artist' and len(found.tracks) == 1 and self.library.speaker_cast):
@@ -438,12 +439,13 @@ class MusicPlayer:
             return dict(handled=True, say='纠错结果只有歌手，请说完整歌名。', end=True)
         if found.notice:
             if found.kind == 'ambiguous' and not previous:
-                return self._ask(session, found.corrected_query or query, found.notice)
+                return self._ask(session, found.corrected_query or query, found.notice, home_only=intent.home_only)
             return {**self.notice(found), 'end': True}
         if found.kind == 'none':
             if previous:
                 return dict(handled=True, say='仍未找到，已结束本次点歌。', end=True)
-            return self._ask(session, found.corrected_query or query, '没有匹配到歌曲，请补充歌手或歌名。')
+            message = '家庭曲库里没找到，请补充歌手或歌名。' if intent.home_only else '没有匹配到歌曲，请补充歌手或歌名。'
+            return self._ask(session, found.corrected_query or query, message, home_only=intent.home_only)
         return await self.play_found(found, trace, voice=bool(session))
 
     async def command(self, text, names=(), session='', *, trace=None):
@@ -470,6 +472,8 @@ class MusicPlayer:
                 if trace is not None:
                     trace['query'] = intent.query
                 return self._ask(session, intent.query, f'是否播放“{intent.query}”？', intent)
+        if intent and (intent.action == 'clarify_song' or (intent.clipped and not (recovery and session))):
+            return dict(handled=True, say='听到了两个点歌请求，请只说一个完整歌名。', end=True)
         try:
             if (recovery and session and self.recent_cast and not self.playing
                     and (clean(text, names) == '关机' or (intent and intent.action == 'stop'))):
@@ -489,7 +493,7 @@ class MusicPlayer:
                     return dict(handled=True, say='请说歌名或歌手。', end=False)
             if pending and not intent:
                 from .correction import followup_query
-                _, _, old, track = pending
+                _, _, old, track, home_only = pending
                 answer = clean(text, names)
                 if answer in ('取消', '算了', '不用了', '不是', '不对'):
                     if trace is not None:
@@ -510,13 +514,15 @@ class MusicPlayer:
                 if track:
                     # No chain of confirmations from ambient speech.
                     return NOT_HANDLED
-                query = followup_query(answer, old, self.library)
+                query = followup_query(answer, old, self.library, home_only=home_only)
                 if not query:
                     return NOT_HANDLED
-                intent = Intent('play', query=query, explicit=True, music=True)
+                intent = Intent('play', query=query, explicit=True, music=True, home_only=home_only)
             if not intent:
                 return NOT_HANDLED
             if recovery and intent.action == 'play' and intent.query and intent.explicit and self.library.ready:
+                if pending and pending[4] and not intent.platform:
+                    intent.home_only = True
                 # A bare follow-up is not permission to upload conversational text.
                 utterance = text if session and not pending and intent.mode != 'artist_only' else ''
                 return await self._recover(intent, session, pending is not None, turn, trace, utterance=utterance)
@@ -579,7 +585,9 @@ class MusicPlayer:
         if not self.library.ready:
             return self._reply("not_ready", end=False) if intent.music else NOT_HANDLED
         if self.settings.backend == "songloft" and intent.query:
-            if self.library.live_search and intent.explicit:
+            if intent.home_only:
+                found = self.library.resolve(intent.query, home_only=True)
+            elif self.library.live_search and intent.explicit:
                 found = await asyncio.to_thread(self.library.resolve, intent.query)
             else:
                 found = self.library.resolve(intent.query, allow_live=False)

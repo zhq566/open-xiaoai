@@ -75,7 +75,7 @@ def health_rows(start):
 
 STAGES = {'home': '家庭曲库', 'netease': '网易云已同步歌单', 'netease_live': '网易云实时搜索'}
 METHODS = {'dictionary': '纠错词典', 'near': '近音建议', 'model': '模型建议', 'rewrite': 'AI 结构化改写',
-           'exact': '完整歌名匹配', 'phonetic': '拼音匹配', 'artist': '歌手匹配',
+           'prefix': '歌名末字补全', 'exact': '完整歌名匹配', 'phonetic': '拼音匹配', 'artist': '歌手匹配',
            'version': '基础歌名匹配（版本回退）', 'studio': '录音室版优先',
            'filename': '歌手与本地文件名匹配', 'phonetic_version': '拼音与版本回退'}
 OUTCOMES = {'none': '没有匹配的歌手、歌名或版本', 'artist': '命中歌手', 'track': '命中歌曲',
