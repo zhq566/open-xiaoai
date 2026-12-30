@@ -64,15 +64,17 @@ def music_search(query: str) -> dict[str, Any]:
 
 
 @server.tool()
-def music_play(query: str = "") -> dict[str, Any]:
-    """Play household music on the speaker. Send only music keywords; if playable=false,
-    relay `say` and do not claim playback or retry through another tool.
+def music_play(query: str) -> dict[str, Any]:
+    """Play only on an explicit user request. Never infer a request from a wake word,
+    unclear speech or a search result. Ask for clarification instead of guessing.
 
-    query: a singer ("梁静茹"), a song ("勇气") or both ("梁静茹的勇气"); "" plays
-    everything shuffled. Names may be homophones or traditional characters.
-    Reply with the returned `say` (or a few words of your own); handled=false
-    means nothing was found or played: tell the user."""
-    return _request("/music/play", {"query": query})
+    query: a singer ("梁静茹"), a song ("勇气") or both ("梁静茹的勇气"). Never leave blank.
+    Names may be homophones or traditional characters. If playable=false, relay `say`
+    and do not claim playback or retry through another tool. handled=false means
+    nothing was found or played."""
+    if not isinstance(query, str) or not any(ch.isalnum() for ch in query):
+        return {"handled": False, "playable": False, "say": "未指定歌名或歌手，没有播放。"}
+    return _request("/music/play", {"query": query.strip()})
 
 
 @server.tool()

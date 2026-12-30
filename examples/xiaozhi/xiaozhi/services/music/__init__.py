@@ -16,7 +16,7 @@ import time
 from xiaozhi.ref import set_music
 from xiaozhi.services.audio.health import HEALTH
 from xiaozhi.services.music import server
-from xiaozhi.services.music.library import MusicLibrary
+from xiaozhi.services.music.library import MusicLibrary, normalize
 from xiaozhi.services.music.player import NOT_HANDLED, MusicError, MusicPlayer, MusicSettings, shell_results, match_details
 from xiaozhi.services.music.intent import parse, voice_song
 
@@ -117,10 +117,15 @@ class MusicService:
         return dict(**info, result=reason)
 
     def play_query(self, query):
-        """Play what `query` finds ("" plays everything), for Hermes' tool."""
+        """Tool requests must name a target. Only the voice parser can request shuffle."""
+        invalid = {**NOT_HANDLED, "playable": False, "say": "未指定歌名或歌手，没有播放。"}
+        if not isinstance(query, str) or not normalize(query):
+            return invalid
         if not self.library.ready:
             return {"handled": False, "error": "曲库还在整理"}
         found = self.library.resolve(query)
+        if found.kind == "all":  # Backend-specific normalization can also remove the query.
+            return invalid
         if found.notice:
             return self._answered(query, self.player.notice(found))
         if found.kind == "none":

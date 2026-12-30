@@ -151,6 +151,10 @@ class DiagnosticTests(unittest.TestCase):
         self.proc.create_time.return_value = time.time()
         self.assertEqual(self.view.read(ticket), dict(remaining=0))
 
+    def test_music_link_timeout_is_distinct_from_manual_stop(self):
+        self.assertIn('暂停自动续播', d.health_event(dict(event='music_stop', reason='link_timeout')))
+        self.assertEqual(d.health_event(dict(event='music_stop')), '家庭音乐已停止')
+
     def test_music_trace_allowlist_and_window(self):
         steps = [dict(stage='home', outcome='none', reason='artist', candidates=2, title='private'),
                  dict(stage='netease', outcome='none', method='private'),

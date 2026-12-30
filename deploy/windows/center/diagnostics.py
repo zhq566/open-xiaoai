@@ -102,6 +102,8 @@ def music_stages(stages):
 
 def health_event(row):
     event = row['event']
+    if event == 'music_stop' and row.get('reason') == 'link_timeout':
+        return '音箱播放状态超时，已暂停自动续播'
     if event == 'music_correction':
         method = METHODS.get(str(row.get('method')))
         return '歌名纠错 · ' + method if method else None

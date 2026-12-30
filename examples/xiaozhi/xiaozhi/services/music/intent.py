@@ -32,7 +32,10 @@ _SWITCH = re.compile(r"(?:换一首|换首|换成|换一个|换个|换)(?P<rest>
 _NEXT = re.compile(r"下一首|下首|下一曲|换一首|换首|换个歌|换一个歌|换歌|切歌|切一首|跳过这首|跳过|不想听这首")
 _PREV = re.compile(r"上一首|上首|上一曲|前一首|回到上一首")
 _REPEAT_ONE = re.compile(r"单曲循环|循环(?:播放)?这首|一直放这首|重复(?:播放)?这首")
-_SHUFFLE = re.compile(r"随机播放|随机放|乱序播放|打乱顺序")
+# This mode can start a queue from idle. A mention or negation is not a command.
+_SHUFFLE = re.compile(
+    r"(?:切换到|切换成|切换为|改成|改为|开启|打开)?(?:随机播放|随机放|乱序播放|打乱顺序)(?:模式|音乐|歌曲|歌)?"
+)
 _SEQUENCE = re.compile(r"顺序播放|按顺序放|按顺序播放|列表循环|顺序放")
 _RESUME = re.compile(r"(?:继续|接着|恢复)(?:播放|放|播|听)?(?:音乐|歌曲|歌|刚才的歌)?")
 _SONG = r"(?:是|叫)?(?:一首|首)?(?:什么|啥|哪首|哪一首)(?:歌|歌曲|曲子|音乐)"
@@ -180,7 +183,7 @@ def parse(text, names=()):
         return Intent("mode", mode="repeat_one")
     if short and _SEQUENCE.search(t):
         return Intent("mode", mode="sequence")
-    if short and _SHUFFLE.search(t):
+    if _SHUFFLE.fullmatch(t):
         return Intent("mode", mode="shuffle")
     if _RESUME.fullmatch(t):
         return Intent("resume")

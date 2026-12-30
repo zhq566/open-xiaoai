@@ -125,7 +125,7 @@ class MusicRequestHandler(BaseHTTPRequestHandler):
                     return self._json({'error': 'invalid selection'}, 400)
                 result = self.service.cast_preview(body['ticket'])
             elif path == "/music/play":
-                result = self.service.play_query(str(body.get("query") or ""))
+                result = self.service.play_query(body.get("query") if isinstance(body, dict) else None)
             elif path == "/music/control":
                 result = self.service.control(str(body.get("action") or ""))
             elif path == "/music/rescan":

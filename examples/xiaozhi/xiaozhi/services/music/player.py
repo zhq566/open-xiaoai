@@ -32,6 +32,8 @@ QUICK_FAIL_S = 3.0
 MAX_FAILURES = 3
 # One wait on the speaker covers this long; then it is asked again.
 WAIT_S = 30
+# A late "ended" after the speaker reconnects is not a normal end of track.
+PLAYBACK_STALE_S = 3 * WAIT_S
 
 SETUP = r"""
 d=/tmp/xq-music
@@ -690,16 +692,22 @@ class MusicPlayer:
 
     async def _watch(self, token, pid, track):
         """Wait for the song to end on the speaker, then play the next one."""
-        while token == self._token:
+        last_confirmed = self.started_at
+        while token == self._token and self.clock() - last_confirmed < PLAYBACK_STALE_S:
             try:
                 result = await self.run_shell(WAIT.format(seconds=WAIT_S, pid=pid), (WAIT_S + 10) * 1000)
+                state = (result.stdout or "").strip()
             except Exception:
-                await asyncio.sleep(2)  # link hiccup: ask again
-                continue
+                state = ""
             if token != self._token:
                 return
-            if "ended" in (result.stdout or ""):
+            now = self.clock()
+            if now - last_confirmed >= PLAYBACK_STALE_S or state == "ended":
                 break
+            if state != "running":
+                await asyncio.sleep(2)  # link hiccup: ask again
+                continue
+            last_confirmed = now
             if track.duration and self.elapsed() > track.duration + 60:
                 print(f"⚠️ 歌曲超时未结束，跳到下一首: {track.path}")
                 await self.run_shell(STOP, 5000)
@@ -708,6 +716,16 @@ class MusicPlayer:
             if token != self._token:
                 return
             self.stream_ticket = None
+            if self.clock() - last_confirmed >= PLAYBACK_STALE_S:
+                # Keep the queue, but never count offline time as music or send commands
+                # to a possibly different speaker after a reconnect.
+                self.position = self.offset + last_confirmed - self.started_at
+                self.playing = False
+                self.pid = None
+                self._base_url = None
+                HEALTH.emit("music_stop", position=round(self.position, 1), reason="link_timeout")
+                print("⏸️ 音箱播放状态超时，已暂停自动续播，可说“继续播放”")
+                return
             played = self.clock() - self.started_at
             self._failures = self._failures + 1 if played < QUICK_FAIL_S else 0
             HEALTH.emit("music_end", id=track.id, played=round(played, 1), failures=self._failures)

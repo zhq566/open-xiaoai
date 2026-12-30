@@ -13,7 +13,7 @@ import xiaozhi.event as event_module
 from xiaozhi.event import Step
 from xiaozhi.services.audio.kws import _KWS
 from xiaozhi.services.music import MusicService
-from xiaozhi.services.music.player import MusicPlayer, MusicSettings, softvol
+from xiaozhi.services.music.player import PLAYBACK_STALE_S, WAIT_S, MusicPlayer, MusicSettings, softvol
 from xiaozhi.services.music.server import byte_range, track_span
 from xiaozhi.services.protocols.typing import DeviceState
 
@@ -32,6 +32,8 @@ class FakeSpeaker:
         self.ended = {}
         self.left = ""  # a song still playing from before a restart
 
+        self.polls = []  # scripted replies before the final end notification
+
     def end(self, pid):
         self.ended.setdefault(pid, asyncio.Event()).set()
 
@@ -45,6 +47,12 @@ class FakeSpeaker:
         if script.startswith("pidof"):
             return SimpleNamespace(stdout=self.left, stderr="", exit_code=0 if self.left else 1)
         if "kill -0" in script:
+            if self.polls:
+                clock, seconds, state = self.polls.pop(0)
+                clock.now += seconds
+                if state is None:
+                    raise TimeoutError
+                return SimpleNamespace(stdout=state, stderr="", exit_code=0)
             pid = int(re.search(r"kill -0 (\d+)", script).group(1))
             await self.ended.setdefault(pid, asyncio.Event()).wait()
             return SimpleNamespace(stdout="ended\n", stderr="", exit_code=0)
@@ -100,6 +108,13 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         for text in ["今天天气怎么样", "放假了吗", "暂停", "下一首", "这是什么歌", "继续"]:
             self.assertFalse((await self.player.command(text))["handled"], text)
         self.assertEqual(self.speaker.started(), [])
+
+    async def test_shuffle_requires_a_request_not_a_mention(self):
+        for text in ("天猫精灵", "不啊", "为什么随机播放", "不要随机播放", "是不是随机播放"):
+            await self.player.command(text, names=("天猫精灵",))
+        self.assertEqual(self.speaker.started(), [])
+        await self.player.command("请随机播放")
+        self.assertEqual(len(self.speaker.started()), 1)
 
     async def test_random_play_says_what_it_picked(self):
         for _ in range(10):  # the pick is random; songs with and without a singer
@@ -183,12 +198,52 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         result = await self.player.command("这是什么歌")
         self.assertEqual(result["say"], f"这是{first.artist}的{first.title}。")
 
+    async def finish_normally(self, seconds=200):
+        # A healthy speaker confirms the song is running every WAIT_S seconds.
+        polls, tail = divmod(seconds, WAIT_S)
+        self.speaker.polls.extend([(self.clock, WAIT_S, "running")] * polls)
+        self.speaker.polls.append((self.clock, tail, "ended"))
+        await self.settle()
+
+    async def test_stale_end_after_reconnect_needs_manual_resume(self):
+        self.speaker.polls = [(self.clock, WAIT_S, "running"), (self.clock, 7 * 3600, "ended")]
+        await self.player.command("播放梁静茹的勇气")
+        first = self.player.current
+        await self.settle()
+        self.assertFalse(self.player.playing)
+        self.assertIsNone(self.player.pid)
+        self.assertIsNone(self.player._base_url)
+        self.assertEqual(self.player.position, WAIT_S)
+        self.assertIs(self.player.current, first)
+        self.assertEqual(len(self.speaker.started()), 1)
+        await self.player.command("继续播放")
+        self.assertTrue(self.player.playing)
+        self.assertIn(f"?start={WAIT_S}", self.speaker.started()[-1])
+
+    async def test_repeated_link_failures_expire_even_without_reconnect(self):
+        self.speaker.polls = [(self.clock, PLAYBACK_STALE_S / 3, None)] * 3
+        self.player.settings.backend = "songloft"
+        await self.player.play(self.player.library.tracks)
+        self.assertIsNotNone(self.player.stream_ticket)
+        with patch("xiaozhi.services.music.player.asyncio.sleep", new_callable=AsyncMock):
+            await asyncio.gather(*self.player._tasks)
+        self.assertIsNone(self.player.stream_ticket)
+        self.assertFalse(self.player.playing)
+        self.assertEqual(self.player.index, 0)
+        self.assertEqual(len(self.speaker.started()), 1)
+
+    async def test_short_link_failure_still_allows_normal_advance(self):
+        self.speaker.polls = [(self.clock, 10, None), (self.clock, 5, "ended")]
+        await self.player.command("放梁静茹的歌")
+        with patch("xiaozhi.services.music.player.asyncio.sleep", new_callable=AsyncMock):
+            await asyncio.gather(*self.player._tasks)
+        self.assertTrue(self.player.playing)
+        self.assertEqual(len(self.speaker.started()), 2)
+
     async def test_the_next_song_follows_when_one_ends(self):
         await self.player.command("放梁静茹的歌")
         first = self.player.current
-        self.clock.now += 200
-        self.speaker.end(self.player.pid)
-        await self.settle()
+        await self.finish_normally()
         self.assertEqual(len(self.speaker.started()), 2)
         self.assertIsNot(self.player.current, first)
 
@@ -197,16 +252,12 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         # The folder backend builds a longer queue. Songloft gives the player one track.
         await self.player.play([self.player.library.tracks[0]])
         self.assertEqual(len(self.player.queue), 1)
-        self.clock.now += 200
-        self.speaker.end(self.player.pid)
-        await self.settle()
+        await self.finish_normally()
         self.assertFalse(self.player.playing)
         self.assertEqual(len(self.speaker.started()), 1)
         await self.player.command('继续播放')
         await self.player.command('单曲循环')
-        self.clock.now += 200
-        self.speaker.end(self.player.pid)
-        await self.settle()
+        await self.finish_normally()
         self.assertTrue(self.player.playing)
         self.assertEqual(len(self.speaker.started()), 3)
 
@@ -214,9 +265,7 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         await self.player.command("放梁静茹的歌")
         await self.player.command("单曲循环")
         first = self.player.current
-        self.clock.now += 200
-        self.speaker.end(self.player.pid)
-        await self.settle()
+        await self.finish_normally()
         self.assertIs(self.player.current, first)
         self.assertEqual(len(self.speaker.started()), 2)
 
@@ -301,6 +350,14 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 None, lambda: get(f"/music/track/{track.id}.mp3", {"Range": "bytes=10-19"}))
             self.assertEqual((status, body), (206, bytes(range(10, 20))))
             with patch("xiaozhi.services.music.player.HEALTH"):
+                for request in ({}, {"query": None}, {"query": ""}, {"query": "  "}, {"query": "。！？"},
+                                {"query": ["勇气"]}):
+                    status, body = await asyncio.to_thread(get, "/music/play", {}, json.dumps(request).encode())
+                    result = json.loads(body)
+                    self.assertFalse(result["handled"])
+                    self.assertFalse(result["playable"])
+                self.assertEqual(speaker.started(), [])
+                ended.assert_not_called()
                 status, body = await loop.run_in_executor(
                     None, lambda: get("/music/command", {"Content-Type": "application/json"},
                                       json.dumps({"text": "播放勇气"}).encode()))

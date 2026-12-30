@@ -84,6 +84,15 @@ class MusicToolTests(unittest.TestCase):
         self.assertEqual(FakeBridge.calls[2], ("POST", "/music/play", {"query": "梁静茹"}))
         self.assertEqual(FakeBridge.calls[3], ("POST", "/music/control", {"action": "next"}))
 
+    def test_play_requires_a_target_and_never_forwards_blank_queries(self):
+        with self.assertRaises(TypeError):
+            music.music_play()
+        for query in ("", "   ", "。！？", None):
+            result = music.music_play(query)
+            self.assertFalse(result["handled"])
+            self.assertFalse(result["playable"])
+        self.assertEqual(FakeBridge.calls, [])
+
     def test_a_bridge_that_is_down_is_reported(self):
         with patch.dict(os.environ, {"MUSIC_URL": "http://127.0.0.1:9"}):
             result = music.music_play("梁静茹")
