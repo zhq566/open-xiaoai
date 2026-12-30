@@ -412,6 +412,42 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await submit(ticket)).json()['accepted'])
         self.assertEqual([c['id'] for c in self.host.casts], [702, 803])
 
+    async def test_bare_play_confirms_the_candidate_instead_of_shuffling(self):
+        p = self.enable_cast()
+        await p.command('播放帕沙女孩', session='one')
+        await p.command('播放', session='other')
+        self.assertFalse(p.queue or self.scripts or self.host.casts)
+        await p.command('播放帕沙女孩', session='one')
+        reply = await p.command('播放。', session='one')
+        self.assertTrue(reply['accepted'])
+        self.assertEqual([c['id'] for c in self.host.casts], [701])
+        self.assertFalse(p.queue or self.scripts)
+
+    async def test_stale_speaker_snapshot_refreshes_before_one_play_request(self):
+        p = self.enable_cast()
+        device = dict(type='speaker', id='one', available=False)
+        self.host.devices = [device]
+        with patch('xiaozhi.services.music.speaker_status.time.sleep',
+                   side_effect=lambda _: device.update(available=True)) as wait:
+            reply = await p.command('播放帕莎女孩', session='one')
+        wait.assert_called_once()
+        self.assertTrue(reply['accepted'])
+        self.assertEqual(len(self.host.casts), 1)
+        self.assertEqual(reply['say'], '已提交播放请求。')
+
+    async def test_refresh_cannot_switch_devices_or_assume_online(self):
+        p = self.enable_cast()
+        device = dict(type='speaker', id='one', available=False)
+        for refreshed in ([device], [dict(device, id='two', available=True)],
+                          [dict(device, available=True), dict(type='group')], []):
+            self.host.devices = [device]
+            with patch('xiaozhi.services.music.speaker_status.time.sleep',
+                       side_effect=lambda _: setattr(self.host, 'devices', refreshed)) as wait:
+                reply = await p.command('播放帕莎女孩', session='one')
+            self.assertFalse(reply['accepted'])
+            self.assertTrue(1 <= wait.call_count <= 5)
+        self.assertFalse(self.host.casts)
+
     async def test_cast_rejects_missing_offline_group_or_multiple_devices(self):
         p = self.enable_cast()
         device = self.host.devices[0]
@@ -441,14 +477,16 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cast_confirmation_rechecks_id_and_session(self):
         p = self.enable_cast()
-        self.assertTrue((await p.command('播放帕沙女孩', session='one'))['followup'])
+        question = await p.command('播放帕沙女孩', session='one')
+        self.assertTrue(question['followup'])
+        self.assertEqual(question['say'], '是否播放“好烦”的“帕莎女孩”？')
         await p.command('确认播放', session='two')
         await p.command('播放帕沙女孩', session='one')
         self.host.results['songs'][1]['id'] = 702
         self.assertIn('变化', (await p.command('确认播放', session='one'))['say'])
         self.assertFalse(self.host.casts)
         await p.command('播放帕沙女孩', session='one')
-        self.assertTrue((await p.command('确认播放', session='one'))['accepted'])
+        self.assertTrue((await p.command('确认。', session='one'))['accepted'])
         self.assertEqual(self.host.casts[0]['id'], 702)
 
     async def test_cast_failure_no_redirect_retry_or_private_details(self):
@@ -704,7 +742,7 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         await p.command('播放星河', session='A')
         result = await p.command('歌手是林雪', session='A')
         self.assertTrue(result['followup'])
-        self.assertIn('林雪的星河', result['say'])
+        self.assertEqual(result['say'], '是否播放“林雪”的“星河”？')
         await p.command('取消', session='A')
         self.assertFalse(p.awaiting())
         self.assertFalse(self.scripts)
@@ -720,7 +758,7 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.host.results['songs'] = [dict(title='改变自己', artist='其他歌手', id=12)]
         result = await player.command(text, session='A')
         self.settings.rewrite_song.assert_called_once_with(text)
-        self.assertIn('王力宏的改变自己', result['say'])
+        self.assertEqual(result['say'], '是否播放“王力宏”的“改变自己”？')
         self.assertTrue(result['followup'])
         self.assertFalse(self.host.casts)
         await player.command('取消', session='A')
@@ -782,7 +820,7 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         rewrite.assert_not_called()
         result = await player.command(text, session='A')
         rewrite.assert_called_once_with(text)
-        self.assertIn('林雪的晴空', result['say'])
+        self.assertEqual(result['say'], '是否播放“林雪”的“晴空”？')
         self.assertTrue(result['followup'])
         self.assertFalse(self.scripts or self.host.queries)
         await player.command('取消', session='A')

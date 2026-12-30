@@ -277,6 +277,10 @@ class MusicPlayer:
         HEALTH.emit('music_followup', confirm=track is not None)
         return dict(handled=True, say=message, end=False, followup=True, playable=False)
 
+    def _ask_track(self, session, query, track):
+        artist = f'“{track.artist}”的' if track.artist else ''
+        return self._ask(session, query, f'是否播放{artist}“{track.title}”？', track)
+
     async def _cast(self, track, turn, started):
         # The plugin chooses the managed speaker. Never place this track in the local queue.
         def result(message, accepted=False):
@@ -345,8 +349,7 @@ class MusicPlayer:
             trace.update(match_details(found), kind=found.kind, result='未播放')
         if found.kind == 'track':
             if found.correction in ('near', 'model', 'rewrite') or previous:
-                target = found.corrected_query or query
-                return self._ask(session, target, f'是{found.tracks[0].label()}吗？请说确认播放或取消。', found.tracks[0])
+                return self._ask_track(session, found.corrected_query or query, found.tracks[0])
             return await self.play_found(found, trace)
         if (session and found.kind == 'metadata' and found.source == 'netease_live'
                 and found.method != 'artist' and len(found.tracks) == 1 and self.library.speaker_cast):
@@ -354,8 +357,7 @@ class MusicPlayer:
             if not track.speaker_track:
                 return await self._cast(track, turn, started)
             if previous or found.correction in ('near', 'model', 'rewrite') or found.method != 'exact':
-                return self._ask(session, found.corrected_query or query,
-                                 f'要把{track.label()}投放到 Songloft 音箱吗？请说确认播放或取消。', track)
+                return self._ask_track(session, found.corrected_query or query, track)
             return await self._cast(track, turn, started)
         if found.kind == 'artist' and found.correction:
             return dict(handled=True, say='纠错结果只有歌手，请说完整歌名。', end=True)
@@ -384,13 +386,19 @@ class MusicPlayer:
                 # A clipped phrase isn't enough authority to search online or start playback.
                 if trace is not None:
                     trace['query'] = intent.query
-                return self._ask(session, intent.query, f'要播放《{intent.query}》吗？请说确认播放或取消。', intent)
+                return self._ask(session, intent.query, f'是否播放“{intent.query}”？', intent)
         try:
             if recovery and clean(text, names) == '关机':
                 if self.playing or await self._left_playing():
                     await self.stop()
                     return dict(handled=True, say='已停止播放。', end=True)
                 return dict(handled=True, say='已退出对话。', end=True)
+            # A bare “播放” answers the pending question, not a new shuffle request.
+            if recovery and session and intent and intent.resume:
+                if pending and pending[3] is not None:
+                    intent = None
+                elif not self.queue:
+                    return dict(handled=True, say='请说歌名或歌手。', end=False)
             if pending and not intent:
                 from .correction import followup_query
                 _, _, old, track = pending
@@ -399,7 +407,7 @@ class MusicPlayer:
                     if trace is not None:
                         trace.update(query=old, result='已取消')
                     return dict(handled=True, say='已取消。', end=True)
-                if track and answer in ('确认播放', '确认', '是的', '对', '没错'):
+                if track and answer in ('确认播放', '确认', '播放', '是', '是的', '对', '没错'):
                     if trace is not None:
                         trace.update(query=old, result='未播放')
                     if isinstance(track, Intent) and track.action == 'confirm_title':

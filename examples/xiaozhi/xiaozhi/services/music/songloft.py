@@ -13,6 +13,7 @@ import requests
 
 from xiaozhi.services.music.library import Found, MusicLibrary, Track, normalize, split_artists
 from xiaozhi.services.music.catalogue_match import Index as _Index, file_alias, key as _key
+from xiaozhi.services.music import speaker_status
 
 NETEASE = "daily-recommendation"
 LIVE_SOURCE = "netease_live"
@@ -57,23 +58,20 @@ class SongloftClient:
         return data["songs"]
 
     def check_speaker(self):
-        with self._request('GET', '/media-players', timeout=(1, 2)) as response:
-            if response.status_code in (401, 403):
-                return '请检查 Songloft 设备访问权限。'
-            if response.status_code != 200:
-                return '未能读取投放设备，请检查 Songloft 版本和智能音箱插件。'
-            data = response.json()
-        rows = data.get('devices') if isinstance(data, dict) else None
-        if not isinstance(rows, list) or not all(isinstance(d, dict) for d in rows):
-            return '无法确认投放设备。'
-        speakers = [d for d in rows if d.get('type') in ('speaker', 'group')]
-        if not speakers:
-            return '未找到受管音箱，请先在 Songloft 智能音箱插件中接入音箱。'
-        if len(speakers) != 1 or speakers[0]['type'] != 'speaker':
-            return '投放目标不唯一，请在 Songloft 中只保留一台受管音箱，不使用分组。'
-        if speakers[0].get('available') is not True:
-            return 'Songloft 受管音箱离线。'
-        return ''
+        def read_devices():
+            with self._request('GET', '/media-players', timeout=(1, 2)) as response:
+                if response.status_code in (401, 403):
+                    raise PermissionError
+                if response.status_code != 200:
+                    raise ValueError
+                return response.json()
+
+        try:
+            return speaker_status.check_speaker(read_devices)
+        except PermissionError:
+            return '请检查 Songloft 设备访问权限。'
+        except (requests.RequestException, ValueError):
+            return '未能读取音箱状态，请检查智能音箱插件。'
 
     def send_to_speaker(self, track):
         # Only hand off the selection. No browser target, stream URL, retries or media proxy.
@@ -91,7 +89,7 @@ class SongloftClient:
             if not isinstance(data, dict):
                 return False, '未收到有效的音箱投放回执。'
             if response.status_code == 200 and data.get('accepted') is True:
-                return True, f'已向 Songloft 音箱提交《{track.title}》。'
+                return True, '已提交播放请求。'
             if data.get('error') == 'speaker_missing':
                 return False, '没有找到 Songloft 已接管的音箱。'
             if data.get('error') == 'speaker_ambiguous':

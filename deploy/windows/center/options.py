@@ -28,6 +28,10 @@ def _word_defaults():
 
 
 WORD_DEFAULTS = _word_defaults()
+# Use the same device checks without importing the bridge's audio dependencies.
+_check_speaker = runpy.run_path(str(
+    m.DEPLOY.parent / 'examples/xiaozhi/xiaozhi/services/music/speaker_status.py'
+))['check_speaker']
 
 
 class Problem(Exception):
@@ -370,17 +374,9 @@ def check(kind):
         if not url or not token:
             raise Problem('请先保存 Songloft 地址与令牌。')
         if kind == 'speaker':
-            data = request(url + '/api/v1/media-players', token)
-            rows = data.get('devices') if isinstance(data, dict) else None
-            if not isinstance(rows, list) or not all(isinstance(d, dict) for d in rows):
-                raise Problem('无法确认设备列表，请检查 Songloft 版本。')
-            speakers = [d for d in rows if d.get('type') in ('speaker', 'group')]
-            if not speakers:
-                raise Problem('未找到受管音箱。请在 Songloft 启用智能音箱插件，接入并勾选目标音箱。')
-            if len(speakers) != 1 or speakers[0]['type'] != 'speaker':
-                raise Problem('请在 Songloft 中只保留一台受管音箱，不使用投放分组。')
-            if speakers[0].get('available') is not True:
-                raise Problem('受管音箱离线，请检查 Songloft 智能音箱插件。')
+            problem = _check_speaker(lambda: request(url + '/api/v1/media-players', token))
+            if problem:
+                raise Problem(problem)
             return '检测到一台在线受管音箱。未发送播放指令，歌曲权限由网易云插件判断。'
         data = request(url + '/api/v1/songs?type=local&limit=1&after=', token)
         if not isinstance(data, dict) or 'songs' not in data:

@@ -61,6 +61,15 @@ class CenterTests(unittest.TestCase):
                 with self.assertRaises(options.Problem):
                     options.check('speaker')
 
+    def test_speaker_check_waits_for_same_device_to_refresh(self):
+        device = dict(type='speaker', id='private-id', available=False)
+        with patch.object(options, 'request', side_effect=[{'devices': [device]},
+                          {'devices': [dict(device, available=True)]}]) as get:
+            result = options.check('speaker')
+        self.assertIn('在线', result)
+        self.assertNotIn('private', result)
+        self.assertEqual(get.call_count, 2)
+
     def test_stop_only_calls_fixed_music_control_and_hides_queue(self):
         with (patch.object(m, 'process', return_value=Mock()), patch.object(m, 'owns_ports', return_value=True),
               patch.object(monitor.requests, 'Session') as session):
