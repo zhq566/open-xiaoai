@@ -233,7 +233,7 @@ class MusicService:
 
     async def on_wake(self):
         self.player.reset_turn()
-        await self.player.duck()
+        return await self.player.duck()
 
     async def on_listen(self):
         # A follow-up may still need the pending song/title confirmation.

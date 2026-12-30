@@ -1,4 +1,4 @@
-"""Temporary control of a cast accepted by this bridge, on the same speaker.
+"""Temporary control of playback on the current speaker.
 
 The native player has no xqmusicvol. Never change the master volume, replay
 an online request, or infer that a cast is playing from its receipt alone.
@@ -44,8 +44,9 @@ class CastPlayback:
         return state
 
     async def pause_for_wake(self):
+        """Return False only if we saw playing but couldn't confirm a pause."""
         if self.paused_here:
-            return
+            return True
         state = await self._state()
         if state != 'playing':
             if state == 'idle':
@@ -63,8 +64,9 @@ class CastPlayback:
         if accepted and await self._after('playing') == 'paused':
             self.paused_here = True
             HEALTH.emit('music_cast_paused')
-        else:
-            HEALTH.emit('music_cast_pause_failed')
+            return True
+        HEALTH.emit('music_cast_pause_failed')
+        return False
 
     async def restore(self, still_idle):
         if not self.paused_here:

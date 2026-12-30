@@ -651,19 +651,26 @@ class __EventManager:
         if not music:
             return
         try:
-            await getattr(music, event)()
+            return await getattr(music, event)()
         except Exception as error:
             print(f"⚠️ 调整音乐音量失败: {error}")
 
     async def wakeup(self, text, source, position=None):
         if source == "kws":
-            # Music down before the wake prompt; it comes back when the
-            # conversation ends. Never hold up the wake for it.
-            try:
-                await asyncio.wait_for(asyncio.shield(self._music("on_wake")), 1.5)
-            except asyncio.TimeoutError:
-                pass
+            # Music down before the wake prompt. Don't send confirmed active
+            # playback to ASR when the speaker failed to pause it.
             player = guarded_player()
+            try:
+                ready = await asyncio.wait_for(asyncio.shield(self._music("on_wake")), 1.5)
+            except asyncio.TimeoutError:
+                # The shielded pause can still complete; the duck watchdog
+                # restores it if this wake didn't start a conversation.
+                ready = not (player and (player.playing or getattr(player, 'recent_cast', None)
+                                         or getattr(player.settings, 'pause_native_on_wake', False)))
+            if ready is False:
+                HEALTH.emit('music_wake_blocked')
+                print('⚠️ 未能确认音乐已暂停，跳过本次收音，请重新唤醒')
+                return
             if player and (player.playing or getattr(player, 'cast_paused', False)):
                 greeting = APP_CONFIG['wakeup'].get('music_greeting', True)
                 HEALTH.emit('music_wake', greeting=greeting)

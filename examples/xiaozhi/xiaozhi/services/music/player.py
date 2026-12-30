@@ -165,6 +165,7 @@ class MusicSettings:
     songloft_netease_live_search: bool = False
     songloft_netease_cast: bool = False
     voice_recovery: bool = False
+    pause_native_on_wake: bool = False
     title_corrections: dict = field(default_factory=dict)
     suggest_title: object = None
     rewrite_song: object = None
@@ -701,6 +702,11 @@ class MusicPlayer:
             if cast and not self.playing:
                 if not include_cast:
                     raise MusicError('投放请在本机管理中心或 Songloft 停止。')
+                if cast.expires == 0 and cast.paused_here:
+                    # No cast receipt: an explicit stop only cancels our temporary resume.
+                    self._cast_playback = None
+                    HEALTH.emit('music_cast_left_paused')
+                    return 'cast_paused'
                 try:
                     outcome = await asyncio.wait_for(cast.stop(), 6)
                 except asyncio.TimeoutError:
@@ -886,13 +892,28 @@ class MusicPlayer:
             if self.playing and self.ducked:
                 # Write the target directly: replaying a fade from full volume
                 # would briefly turn the music UP on each listening turn.
-                if await self._set_levels([self._level(True)]) and first:
+                quiet = await self._set_levels([self._level(True)])
+                if quiet and first:
                     HEALTH.emit("music_duck")
+                if not quiet and self.settings.voice_recovery:
+                    return False
 
-            elif self.ducked and hold and (cast := self.recent_cast):
-                # Only the bridge wake owns a temporary pause. Native XiaoAI
-                # recognition, follow-ups and the watchdog must not take it over.
-                await cast.pause_for_wake()
+            elif self.ducked and hold:
+                # Only a fresh bridge wake can pause native playback, never a
+                # follow-up, native XiaoAI recognition or the volume watchdog.
+                cast = self.recent_cast
+                if (not cast and self.settings.pause_native_on_wake and self.settings.voice_recovery
+                        and self.settings.songloft_netease_cast):
+                    # The speaker can still be playing after a bridge restart.
+                    # Zero lifetime: no authority beyond this verified pause.
+                    cast = CastPlayback(self.run_shell, expires=0)
+                    self._cast_playback = cast  # speaker_changed invalidates in-flight reads
+                if cast:
+                    paused = await cast.pause_for_wake()
+                    if not cast.connected or paused is False:
+                        return False
+                    if cast.paused_here and cast.expires == 0:
+                        HEALTH.emit('music_native_wake_pause')
 
     async def unduck(self):
         async with self._lock:

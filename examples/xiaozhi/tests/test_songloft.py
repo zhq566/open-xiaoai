@@ -299,6 +299,71 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         player.run_shell = run
         return speaker
 
+    async def test_native_pause_requires_local_voice_and_cast_opt_in(self):
+        player = self.enable_cast()
+        speaker = self.native_speaker(player)
+        for local, cast, pause in ((False, True, True), (True, False, True), (True, True, False)):
+            self.settings.voice_recovery = local
+            self.settings.songloft_netease_cast = cast
+            self.settings.pause_native_on_wake = pause
+            await self.service.on_wake()
+            await self.service.on_session_end()
+        self.assertFalse(speaker.calls)
+
+    async def test_native_playback_after_restart_pauses_for_one_turn_only(self):
+        player = self.enable_cast()
+        self.settings.pause_native_on_wake = True
+        speaker = self.native_speaker(player)
+        self.assertIsNone(player.recent_cast)
+        await self.service.on_listen()  # not a fresh keyword wake
+        self.assertFalse(speaker.calls)
+        await self.service.on_wake()
+        self.assertTrue(player.cast_paused)
+        self.assertEqual(speaker.state, '2')
+        await self.service.on_listen()
+        await self.service.on_session_end()
+        self.assertEqual(speaker.calls, ['mute_stat', 'pause', 'mute_stat', 'mute_stat', 'play', 'mute_stat'])
+        self.assertIsNone(player.recent_cast)
+        self.assertEqual(speaker.state, '1')
+
+    async def test_unowned_pause_or_disconnect_never_restarts_native_player(self):
+        player = self.enable_cast()
+        self.settings.pause_native_on_wake = True
+        for state in ('0', '2', 'unknown'):
+            speaker = self.native_speaker(player, state)
+            await self.service.on_wake()
+            await self.service.on_session_end()
+            self.assertEqual(speaker.calls, ['mute_stat'])
+        speaker = self.native_speaker(player)
+        await self.service.on_wake()
+        player.speaker_changed()
+        await self.service.on_session_end()
+        self.assertNotIn('play', speaker.calls)
+
+    async def test_stop_for_temporary_pause_does_not_control_other_sources(self):
+        player = self.enable_cast()
+        self.settings.pause_native_on_wake = True
+        speaker = self.native_speaker(player)
+        await self.service.on_wake()
+        reply = await player.command('停止播放', session='A')
+        self.assertIn('暂停', reply['say'])
+        await self.service.on_session_end()
+        self.assertEqual(speaker.calls, ['mute_stat', 'pause', 'mute_stat'])
+        self.assertIsNone(player.recent_cast)
+
+    async def test_pause_failure_is_reported_to_wake(self):
+        player = self.enable_cast()
+        self.settings.pause_native_on_wake = True
+
+        async def reject_pause(script, timeout):
+            return SimpleNamespace(stdout='1', exit_code=0 if script.endswith('mute_stat') else 1)
+
+        player.run_shell = reject_pause
+        self.assertIs(await self.service.on_wake(), False)
+        self.assertFalse(player.cast_paused)
+        await self.service.on_session_end()
+        self.assertIsNone(player.recent_cast)
+
     async def test_cast_wake_pauses_once_and_restores_only_after_exit(self):
         player = self.enable_cast()
         speaker = self.native_speaker(player)

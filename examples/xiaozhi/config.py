@@ -135,6 +135,9 @@ APP_CONFIG = {
         # 音箱用自带播放器从桥接拉歌；只在 OH2P 上验证过。
         "enabled": False,
         "library": "/music",
+        # Windows 本地模式启用音箱投放时，唤醒也临时暂停重启前仍在播的原生媒体。
+        # 固件不能区分播放来源。设为 False 时只处理本次桥接已确认的投放。
+        "pause_native_on_wake": True,
         # 改成 songloft 时不扫描上述目录，音箱仍由本桥接控制，无需 MIoT。
         # 凭据只从环境变量 SONGLOFT_TOKEN 读取。详见 docs/songloft.md。
         "backend": "folder",

@@ -502,6 +502,14 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.wakeup("播放音乐", "xiaoai")
         self.music.on_wake.assert_awaited_once()
 
+    async def test_unconfirmed_pause_never_opens_the_microphone_to_lyrics(self):
+        self.music.on_wake.return_value = False
+        with patch.object(self.manager, '_wake_prompt') as prompt, patch.object(self.manager, 'start_session') as start:
+            await self.manager.wakeup('你好小七', 'kws')
+            prompt.assert_not_awaited()
+            start.assert_not_called()
+        self.vad.resume.assert_not_called()
+
     async def test_every_listen_starts_quiet_before_vad_and_keeps_pending_song(self):
         speaker = FakeSpeaker()
         music = MusicService(MusicSettings(enabled=True, index_path='', voice_recovery=True),

@@ -190,17 +190,28 @@ class XiaoAI:
     @classmethod
     async def init_xiaoai(cls):
         from xiaozhi.ref import get_kws, get_xiaozhi
+        missing_reference = False
+
         def probe():
+            nonlocal missing_reference
+            live = cls.echo_reference_live()
+            age = HEALTH.peek()['input_age_ms']
+            missing = bool(barge_in.get('echo_reference') and not live and age is not None and age < 1000)
+            if missing and not missing_reference:
+                print('⚠️ 音箱有录音但未收到播放回采，无法消除外放回声，请检查音箱客户端版本和回采声道')
+                HEALTH.emit('echo_reference_missing')
+            missing_reference = missing
             kws = get_kws()
             stream = getattr(kws, "stream", None)
             state = getattr(get_xiaozhi(), "device_state", None)
-            return {"kws_paused": bool(getattr(kws, "paused", False)), "device_state": getattr(state, "name", str(state)),
+            return {"echo_reference_live": live,
+                    "kws_paused": bool(getattr(kws, "paused", False)), "device_state": getattr(state, "name", str(state)),
                     "kws_reset_pending": getattr(kws, "_reset_reason", None) is not None,
                     "kws_thread_alive": bool(getattr(kws, "thread", None) and kws.thread.is_alive()),
                     "kws_buffer_samples": len(getattr(stream, "input_bytes", [])) // 2}
+        barge_in = APP_CONFIG.get("barge_in", {})
         HEALTH.start(probe)
         GlobalStream.on_output_data = cls.on_output_data
-        barge_in = APP_CONFIG.get("barge_in", {})
         if barge_in.get("echo_reference", False):
             capture = {**DEFAULT_ECHO_CAPTURE, **barge_in.get("capture", {})}
             open_xiaoai_server.set_echo_ref(json.dumps(capture))

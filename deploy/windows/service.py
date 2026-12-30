@@ -90,7 +90,9 @@ def bridge():
         from song_history import SongHistory
         music.update(voice_recovery=mode == 'local',
                      song_history=SongHistory(RUN) if mode == 'local' else None,
-                     music_db=settings.get('music_attenuation', 10), duck_db=45,
+                     # Use the private mixer's lowest level, never the master volume.
+                     music_db=settings.get('music_attenuation', 10), duck_db=51 if mode == 'local' else 45,
+                     pause_native_on_wake=music.get('pause_native_on_wake', True),
                      title_corrections=settings.get('title_corrections', DEFAULT_CORRECTIONS))
         helper = 'rewrite_song' if settings.get('music_model_rewrite') is True else 'suggest_title'
         music[helper] = from_environment(settings)
