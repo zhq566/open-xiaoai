@@ -166,6 +166,17 @@
           <a id="songlink" target="_blank" rel="noreferrer">打开 Songloft ↗</a>
         </div>
         <article>
+          <div class="toggle">
+            <h2>Songloft 家庭曲库</h2>
+            <button id="rescan-music" type="button" disabled>立即同步</button>
+          </div>
+          <p id="scan-counts">等待曲库连接</p>
+          <p id="scan-reasons" hidden></p>
+          <p id="scan-times"></p>
+          <small>统计本地和已配置的自有 WebDAV，不含网易云歌单。同步只更新桥接索引，不会播放或修改曲库。</small>
+          <div id="scan-result" role="status"></div>
+        </article>
+        <article>
           <h2>点歌检索</h2>
           <p id="tiers">家庭曲库 → 已同步歌单 → 实时搜索</p>
           <form id="search">

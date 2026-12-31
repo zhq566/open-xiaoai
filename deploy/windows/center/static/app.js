@@ -81,6 +81,51 @@ function settingsButton(name) {
   };
   return button;
 }
+const scanReasons = {
+  missing_format: '格式缺失', unsupported_format: '格式未启用或无效', video: '视频',
+  source: '非家庭来源', invalid: '曲目编号或标题无效', duplicate: '重复编号',
+};
+let rescanning = false;
+function scanTime(seconds) {
+  return seconds ? new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false }) : '—';
+}
+function renderScan({ music: m, busy, pending }) {
+  const button = $('rescan-music');
+  const scanning = rescanning || m.scanning;
+  const available = m.library_ready && Number.isInteger(m.library_total);
+  const filtered = available ? m.library_total - m.library_tracks : 0;
+  button.disabled = !!(scanning || busy || pending || !nonce || m.scanning == null);
+  button.textContent = scanning ? '同步中…' : '立即同步';
+  const state = scanning ? '正在同步' : m.stale ? '同步失败' : m.library_ready ? '索引已就绪' : '等待曲库连接';
+  $('library').textContent = available ? `${state} · 共 ${m.library_total} 首，过滤 ${filtered} 首` : state;
+  $('scan-counts').textContent = available
+    ? `${m.stale ? '同步失败，沿用上次结果：' : ''}Songloft 总数 ${m.library_total} 首 · 可播放 ${m.library_tracks} 首 · 已过滤 ${filtered} 首`
+    : state;
+  $('scan-reasons').hidden = !filtered;
+  $('scan-reasons').textContent = Object.entries(scanReasons)
+    .filter(([key]) => m.library_filtered?.[key])
+    .map(([key, label]) => `${label} ${m.library_filtered[key]} 首`).join(' · ');
+  const next = m.next_scan_at ? scanTime(m.next_scan_at) : m.scanning ? '执行中' : '—';
+  $('scan-times').textContent = `上次成功：${scanTime(m.last_scan_at)} · 下次自动同步：${next}`;
+}
+$('rescan-music').onclick = async () => {
+  if (rescanning) return;
+  rescanning = true;
+  const button = $('rescan-music'), result = $('scan-result');
+  button.disabled = true;
+  button.textContent = '同步中…';
+  result.textContent = '';
+  try {
+    const data = await api('music/rescan', {}, 65000);
+    notify(`同步成功，家庭曲库可播放 ${data.tracks} 首。`);
+  } catch (err) {
+    result.textContent = err.message;
+  } finally {
+    rescanning = false;
+    button.textContent = '立即同步';
+    await poll();
+  }
+};
 function render(data) {
   const { rows, music: m, peer, busy, url } = data;
   const required = rows.filter((r) => r.required !== false);
@@ -113,7 +158,7 @@ function render(data) {
   $('live').textContent = m.netease_speaker_cast
     ? '实时检索 · 已启用音箱投放'
     : m.netease_live_search ? '实时检索已开启' : '实时检索未开启';
-  $('library').textContent = m.stale ? '索引已过期' : m.library_ready ? '索引已就绪' : '等待曲库连接';
+  renderScan(data);
   $('queue').textContent = m.library_ready
     ? `音箱队列 ${m.queue_length} 首 · ${m.playing ? '正在播放' : '未播放'}`
     : '曲库未就绪';

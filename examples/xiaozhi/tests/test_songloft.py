@@ -199,6 +199,38 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             SongloftLibrary(self.settings)
 
+    def test_home_scan_stats_do_not_count_plugin_metadata(self):
+        self.host.songs.extend([dict(song(8, '未知'), format=''), dict(song(9, '旧版'), format='wma'),
+                                dict(song(10, '视频'), is_video=True), song(11, ''), song(1, '晴空')])
+        self.assertEqual(self.service.rescan(), {'tracks': 4})
+        status = self.service.status()
+        self.assertEqual(status['library_total'], 9)
+        self.assertEqual(status['library_filtered'], dict(missing_format=1, unsupported_format=1,
+                                                         video=1, invalid=1, duplicate=1))
+        self.assertEqual(status['netease_metadata_tracks'], 2)
+        self.assertEqual(status['last_scan_at'], self.lib.scanned_at)
+        self.assertFalse(status['scanning'])
+        self.host.fail_page = True
+        self.service.rescan()
+        after = self.service.status()
+        for key in ('last_scan_at', 'library_total', 'library_filtered', 'library_tracks'):
+            self.assertEqual(status[key], after[key])
+        self.assertTrue(after['stale'])
+
+    def test_manual_scan_preserves_schedule_and_rejects_overlap(self):
+        with patch('xiaozhi.services.music.time') as clock:
+            clock.time.return_value = 1000
+            clock.sleep.side_effect = InterruptedError
+            with self.assertRaises(InterruptedError):
+                self.service._scan_loop()
+            clock.sleep.assert_called_once_with(600)
+        self.assertEqual(self.service.status()['next_scan_at'], 1600)
+        with self.service._rescan_lock:
+            self.assertTrue(self.service.status()['scanning'])
+            self.assertTrue(self.service.rescan()['busy'])
+        self.service.rescan()
+        self.assertEqual(self.service.status()['next_scan_at'], 1600)
+
     def test_failed_sync_preserves_last_snapshot(self):
         self.host.fail_page = True
         self.host.songs[0] = song(8, "未完成")
@@ -886,7 +918,7 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
             send.assert_called_once()
 
     async def test_live_search_requires_confirmed_miss_and_music_intent(self):
-        self.host.songs.extend([song(8, "远方", "另一位", NETEASE), dict(song(9, "不支持"), format="ogg")])
+        self.host.songs.extend([song(8, "远方", "另一位", NETEASE), dict(song(9, "不支持"), format="wma")])
         self.enable_live(synced=3)
         for query, kind in (("", "all"), ("林雪", "artist"), ("不支持", "unsupported"),
                             ("星河", "ambiguous"), ("远方", "ambiguous")):
@@ -981,6 +1013,18 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
                 session.trust_env = False
                 return session.request(method, url, headers=headers, timeout=3)
         return await asyncio.to_thread(request)
+
+    async def test_ogg_and_aac_playback_types(self):
+        for ext in ('ogg', 'aac'):
+            with self.subTest(ext=ext):
+                self.host.songs[0]['format'] = ext.upper()
+                await asyncio.to_thread(self.lib.scan)
+                url = await self.start()
+                self.assertIn('1.' + ext + '?', url)
+                response = await self.fetch(url, Range='bytes=2-5')
+                self.assertEqual((response.status_code, response.content), (206, b'2345'))
+                self.assertEqual(response.headers['Content-Type'], 'audio/' + ext)
+                await self.service.player.stop()
 
     async def test_ticket_head_range_and_cancellation(self):
         url = await self.start()

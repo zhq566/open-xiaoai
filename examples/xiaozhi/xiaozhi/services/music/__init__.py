@@ -37,6 +37,8 @@ class MusicService:
         self.names = tuple(names)
         self._preview_lock = threading.Lock()
         self._preview = None
+        self._rescan_lock = threading.Lock()
+        self._next_scan_at = None
 
     def start(self):
         server.serve(self, self.settings.http_port)
@@ -46,10 +48,22 @@ class MusicService:
 
     def _scan_loop(self):
         while True:
+            self._next_scan_at = None
             self.rescan()
-            time.sleep(max(60.0, float(self.settings.rescan_minutes) * 60))
+            delay = max(60.0, float(self.settings.rescan_minutes) * 60)
+            self._next_scan_at = time.time() + delay
+            time.sleep(delay)
 
     def rescan(self):
+        # A panel click during an automatic scan must not queue another full scan.
+        if not self._rescan_lock.acquire(blocking=False):
+            return {"busy": True, "error": "曲库正在同步"}
+        try:
+            return self._rescan()
+        finally:
+            self._rescan_lock.release()
+
+    def _rescan(self):
         before = len(self.library.tracks) if self.library.ready else None
         started = time.monotonic()
         try:
@@ -180,13 +194,14 @@ class MusicService:
         return {**result, "status": self.player.status()}
 
     def status(self):
-        status = {**self.player.status(), "library_ready": self.library.ready,
-                  "library_tracks": len(self.library.tracks)}
+        status = self.player.status()
         if self.settings.backend == "songloft":
-            status.update(backend="songloft", stale=self.library.stale,
-                          netease_metadata_tracks=self.library.online_count,
+            status.update(self.library.scan_status(), backend="songloft",
+                          scanning=self._rescan_lock.locked(), next_scan_at=self._next_scan_at,
                           netease_live_search=self.library.live_search,
                           netease_speaker_cast=self.library.speaker_cast)
+        else:
+            status.update(library_ready=self.library.ready, library_tracks=len(self.library.tracks))
         return status
 
     def cast_preview(self, ticket):

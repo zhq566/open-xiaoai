@@ -162,7 +162,7 @@ APP_CONFIG = {
         # 音乐比小七的声音低多少分贝（0 为一样响）
         "music_db": 0,
         # 能放的格式，同一首歌有多个文件时按这个顺序挑（音箱放不了 wma）
-        "formats": ["mp3", "flac", "wav", "m4a"],
+        "formats": ["mp3", "flac", "wav", "m4a", "ogg", "aac"],
         # 不收进曲库的文件夹
         "exclude_dirs": ["Podcasts", "Lyrics", "Images", "Album Artwork"],
         # 同一位歌手的别名，例如 {"田馥甄": ["Hebe"]}

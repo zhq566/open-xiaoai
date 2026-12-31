@@ -237,6 +237,14 @@ def cast_music(data: Ticket):
         return cast(data.ticket)
 
 
+@app.post('/api/music/rescan')
+def rescan_music():
+    if supervisor.busy or (m.RUN / 'pending-restart').exists():
+        raise options.Problem('请等待服务操作完成，配置有变更时请先重启。')
+    from .monitor import rescan_music as rescan
+    return rescan()
+
+
 @app.post('/api/music/stop')
 def stop_music():
     if supervisor.busy:

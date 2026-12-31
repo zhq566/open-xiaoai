@@ -101,7 +101,9 @@
 
 ## 检查与回滚
 
-- 启动自动同步，默认每 10 分钟扫描一次。`GET /music/status` 查看 `backend`、`library_ready`、`library_tracks`、`stale`、`netease_metadata_tracks` 和 `netease_live_search`。家庭曲目数仅包含配置支持的格式。`POST /music/rescan` 可手动同步，分页失败保留上次完整索引。内存索引重启后需重建。
+- 桥接启动时自动同步，默认每 10 分钟扫描一次。Windows 管理中心「音乐测试 → Songloft 家庭曲库」可以查看上次成功时间、下次自动同步时间和过滤原因。点击「立即同步」只重读 Songloft 已收录的曲目，不会扫描硬盘、播放音乐或推迟下次自动同步。进行中的同步不会重复排队。分页失败保留上次成功的完整索引和统计；桥接重启后需重建。
+- 总数仅统计本地与已配置的自有 WebDAV，网易云同步歌单另计。可播放数按桥接配置和元数据计算，不保证每种音箱都能解码。默认启用 MP3、FLAC、WAV、M4A、OGG、AAC；OGG 是容器，实际兼容性取决于内部编码和音箱固件。格式缺失时请在 Songloft 核对源文件并重新扫描。
+- `GET /music/status` 可查看 `library_ready`、`stale`、`scanning`、`last_scan_at` 和 `next_scan_at`（Unix 秒，暂无时间时为 null）、`library_total`、`library_tracks`、`library_filtered`（按原因计数）、`netease_metadata_tracks` 和 `netease_live_search`。`POST /music/rescan` 可手动同步。
 - 用 `GET /music/search?q=帕莎女孩` 预览，不播放。单曲的 `source` 为 `local` / `dav`（家庭）、`netease`（已同步）或 `netease_live`（实时）。网易云命中返回 `kind=metadata`、`playable=false`；服务故障为 `unavailable`。遇到 `ambiguous` 请重说完整歌手和歌名；当前不记忆上一轮候选序号。
 - 先用一首自有测试音频验证本机与群晖实际出声，再验证暂停、继续、上下曲、唤醒压低和对话结束恢复。原播放器启动确认只是获得进程号，不等于已经出声。若音箱没声音，确认桥接到 Songloft、音箱到桥接两个方向的连通性和媒体格式。
 - 回滚：将 `backend` 改回 `folder`，配置原 `library` 目录并重启。无需修改 Songloft 数据；不用时撤销专用凭据。

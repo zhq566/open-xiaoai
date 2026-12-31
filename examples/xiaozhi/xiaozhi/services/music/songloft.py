@@ -5,6 +5,7 @@ import random
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -290,7 +291,17 @@ class SongloftLibrary(MusicLibrary):
         self._pending = {}
         self._scan_lock = threading.Lock()
         self._home = self._online = self._unsupported = None
+        self._filtered = {}
         self.stale = False
+
+    def scan_status(self):
+        # Keep counts, exclusions and completion time from the same successful snapshot.
+        with self._lock:
+            count = len(self.tracks)
+            return dict(library_ready=self.ready, library_tracks=count, stale=self.stale,
+                        library_total=count + sum(self._filtered.values()) if self.ready else None,
+                        library_filtered=self._filtered.copy(), last_scan_at=self.scanned_at,
+                        netease_metadata_tracks=self.online_count)
 
     def _track_from_row(self, row):
         if row.get("is_video"):
@@ -321,14 +332,28 @@ class SongloftLibrary(MusicLibrary):
             try:
                 rows = self.client.rows(bool(self.dav or self.netease))
                 tracks, aliases = {}, {}
+                filtered = Counter()
                 for row in rows:
                     track = self._track_from_row(row)
+                    # Only count local and explicitly enabled DAV rows, not cloud metadata.
+                    if row['type'] == 'local' or (row['type'] == 'remote' and self.dav
+                                                 and row.get('plugin_entry_path') == self.dav):
+                        if row.get('is_video'):
+                            filtered['video'] += 1
+                        elif row['type'] == 'local' and row.get('plugin_entry_path'):
+                            filtered['source'] += 1
+                        elif not track:
+                            filtered['invalid'] += 1
+                        elif track.id in tracks:
+                            filtered['duplicate'] += 1
                     if track:
                         tracks[track.id] = track
                         if track.source == 'local':
                             aliases[track.id] = file_alias(row, track.artists)
                 home = [t for t in tracks.values() if t.source in ("local", "dav")]
                 unsupported = [t for t in tracks.values() if t.source == "unsupported"]
+                for track in unsupported:
+                    filtered['unsupported_format' if track.ext.strip() else 'missing_format'] += 1
                 home.sort(key=lambda t: (t.source != "local", self.formats.index(t.ext), t.id))
                 online = [t for t in tracks.values() if t.source == "netease"]
                 home_index = _Index(home, self._names, aliases)
@@ -340,6 +365,7 @@ class SongloftLibrary(MusicLibrary):
                 raise RuntimeError("Songloft 同步失败，请检查服务、凭据及分页响应") from None
             with self._lock:
                 self._home, self._online, self._unsupported = home_index, online_index, unavailable
+                self._filtered = dict(filtered)
                 self.by_id = {t.id: t for t in home}
                 self.tracks = home
                 self.scanned_at = time.time()

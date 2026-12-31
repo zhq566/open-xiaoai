@@ -152,7 +152,7 @@ class MusicSettings:
     # Ducking ends this long after the wake word at the latest when no
     # conversation follows (the wake prompt plays before one starts).
     duck_hold_s: float = 8.0
-    formats: list = field(default_factory=lambda: ["mp3", "flac", "wav", "m4a"])
+    formats: list = field(default_factory=lambda: ["mp3", "flac", "wav", "m4a", "ogg", "aac"])
     exclude_dirs: list = field(default_factory=lambda: ["Podcasts", "Lyrics", "Images", "Album Artwork"])
     aliases: dict = field(default_factory=dict)
     replies: dict = field(default_factory=dict)

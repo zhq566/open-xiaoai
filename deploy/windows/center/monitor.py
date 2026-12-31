@@ -61,7 +61,12 @@ class Monitor:
                         status = request(m.MUSIC + '/music/status', timeout=1)
                         music = {k: status.get(k) for k in ('library_tracks', 'library_ready', 'stale',
                                  'netease_metadata_tracks', 'netease_live_search', 'netease_speaker_cast',
-                                 'playing', 'queue_length')}
+                                 'library_total', 'last_scan_at', 'next_scan_at', 'scanning', 'playing', 'queue_length')}
+                        filtered = status.get('library_filtered')
+                        if isinstance(filtered, dict):
+                            music['library_filtered'] = {k: filtered[k] for k in (
+                                'video', 'source', 'invalid', 'duplicate', 'missing_format', 'unsupported_format')
+                                if type(filtered.get(k)) is int and filtered[k] > 0}
                         if not music['library_ready'] or music['stale']:
                             continue
                     elif name != 'bridge':
@@ -143,6 +148,26 @@ def diagnostics(name):
             clock = CLOCK.match(line)
             result.append((clock[1] if clock else '[原日志无时间]') + '  ' + event)
     return result[-60:]
+
+
+def rescan_music():
+    cfg = m.settings()
+    proc = m.process('bridge')
+    if not cfg['songloft'] or not proc or not m.owns_ports(proc, 'bridge', cfg):
+        raise Problem('请先启动音乐桥接。')
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(m.MUSIC + '/music/rescan', json={}, timeout=(1, 60), allow_redirects=False)
+            data = response.json() if response.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        raise Problem('未确认同步结果，请查看上次成功时间。') from None
+    if isinstance(data, dict):
+        if data.get('busy') is True:
+            raise Problem('曲库正在同步，请稍候。')
+        if not data.get('error') and type(data.get('tracks')) is int and data['tracks'] >= 0:
+            return {'tracks': data['tracks']}
+    raise Problem('曲库同步失败，请检查 Songloft 服务和凭据。')
 
 
 def stop_music():

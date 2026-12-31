@@ -82,6 +82,27 @@ class CenterTests(unittest.TestCase):
         self.assertNotIn('private', result)
         self.assertEqual(get.call_count, 2)
 
+    def test_rescan_only_calls_owned_bridge_and_returns_count(self):
+        with (patch.object(m, 'process', return_value=Mock()), patch.object(m, 'owns_ports', return_value=False) as owns,
+              patch.object(monitor.requests, 'Session') as session):
+            with self.assertRaises(options.Problem):
+                monitor.rescan_music()
+            session.assert_not_called()
+            owns.return_value = True
+            post = session.return_value.__enter__.return_value.post
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {'tracks': 0, 'private': 'hidden'}
+            self.assertEqual(monitor.rescan_music(), {'tracks': 0})
+            post.assert_called_once_with(m.MUSIC + '/music/rescan', json={}, timeout=(1, 60), allow_redirects=False)
+            for reply in ({'error': 'private'}, {'busy': True}, {'tracks': True}, None):
+                post.return_value.json.return_value = reply
+                with self.assertRaises(options.Problem) as error:
+                    monitor.rescan_music()
+                self.assertNotIn('private', str(error.exception))
+            post.side_effect = monitor.requests.Timeout()
+            with self.assertRaises(options.Problem):
+                monitor.rescan_music()
+
     def test_stop_only_calls_fixed_music_control_and_hides_queue(self):
         with (patch.object(m, 'process', return_value=Mock()), patch.object(m, 'owns_ports', return_value=True),
               patch.object(monitor.requests, 'Session') as session):
