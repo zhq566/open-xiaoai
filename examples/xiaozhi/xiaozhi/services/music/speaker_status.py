@@ -5,7 +5,7 @@ Keep this module dependency-free: the panel does not install the audio stack.
 import time
 
 
-def check_speaker(read_devices):
+def check_speaker(read_devices, *, ready=None):
     """Return an explanation on failure, or an empty string for one ready speaker."""
     # MIoT returns its cached snapshot first and refreshes presence asynchronously.
     # Leave time for the bridge's 6 s freshness check. Never retry a play action.
@@ -31,6 +31,8 @@ def check_speaker(read_devices):
         if target is not None and identity != target:
             return '音箱已变化，请重新点歌。'
         if speaker.get('available') is True:
+            if ready:
+                ready(speaker)
             return ''
         if speaker.get('available') is not False or not isinstance(identity, str) or not identity.strip():
             return unavailable

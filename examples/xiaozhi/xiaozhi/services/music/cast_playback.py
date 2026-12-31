@@ -11,9 +11,11 @@ from xiaozhi.services.audio.health import HEALTH
 
 
 class CastPlayback:
-    def __init__(self, run_shell, expires):
+    def __init__(self, run_shell, expires, duration=0):
         self.run_shell = run_shell
         self.expires = expires
+        self.duration = duration
+        self.cancel_autoplay = False
         self.paused_here = False
         self.connected = True
 
@@ -29,16 +31,48 @@ class CastPlayback:
             pass
         return None
 
-    async def _state(self):
+    async def state(self):
         value = await self._command('mute_stat')
         return {'0': 'idle', '1': 'playing', '2': 'paused'}.get(value, 'unknown')
+
+    async def finished(self, clock, lock, current):
+        """A receipt/timer alone is not an end event. Require observed playback
+        followed by idle near the expected end; unknown and manual pause abort."""
+        if not 10 <= self.duration <= 3600:
+            return False
+        start = last = clock()
+        played = 0
+        playing = False
+        while current():
+            await asyncio.sleep(4)
+            async with lock:
+                if not current():
+                    return False
+                now = clock()
+                gap, last = now - last, now
+                if gap > 12:
+                    return False
+                if self.paused_here:
+                    continue
+                state = await self.state()
+                if state == 'playing':
+                    playing = True
+                    played += gap
+                elif state == 'idle':
+                    if playing:
+                        return played + gap >= self.duration - min(6, self.duration * .1)
+                    if now - start > 12:
+                        return False
+                else:
+                    return False
+        return False
 
     async def _after(self, previous):
         # An operation can return before the native player changes state.
         for delay in (0, 0.08, 0.16):
             if delay:
                 await asyncio.sleep(delay)
-            state = await self._state()
+            state = await self.state()
             if state != previous:
                 return state
         return state
@@ -47,7 +81,7 @@ class CastPlayback:
         """Return False only if we saw playing but couldn't confirm a pause."""
         if self.paused_here:
             return True
-        state = await self._state()
+        state = await self.state()
         if state != 'playing':
             if state == 'idle':
                 self.expires = 0
@@ -71,7 +105,7 @@ class CastPlayback:
     async def restore(self, still_idle):
         if not self.paused_here:
             return
-        state = await self._state()
+        state = await self.state()
         if not self.paused_here or not still_idle():
             return
         self.paused_here = False
@@ -88,8 +122,9 @@ class CastPlayback:
 
     async def stop(self):
         # An explicit stop always revokes the automatic resume, even on timeout.
+        self.cancel_autoplay = True
         self.paused_here = False
-        state = await self._state()
+        state = await self.state()
         if state in ('playing', 'paused'):
             await self._command('stop')
             state = await self._after(state)

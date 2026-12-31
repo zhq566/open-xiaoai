@@ -267,6 +267,114 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.enable_live()
         return self.service.player
 
+    async def test_autoplay_builds_a_home_only_mix_without_changing_the_match(self):
+        self.host.songs.extend([song(11, '星河 (Live)'), song(12, '星河', plugin='dav'),
+                                song(13, '晚风', '云山 / 林雪', 'dav'), song(14, '晚风 (伴奏)'),
+                                song(15, '明月', '林学'), song(16, '彩虹', '林雪', 'other')])
+        player = self.enable_cast()
+        self.assertTrue(player.settings.music_autoplay)
+        self.assertEqual(len(self.lib.find('晴空').tracks), 1)
+        await player.command('播放家庭曲库中的晴空', session='one')
+        self.assertEqual(player.current.title, '晴空')
+        self.assertEqual({t.id for t in player.queue}, {'1', '6', '13'})
+        self.assertEqual(len(player.queue), 3)
+        self.assertFalse(self.host.queries or self.host.casts)
+        await player.stop()
+        player.settings.music_autoplay = False
+        await player.command('播放晴空', session='one')
+        self.assertEqual(player.queue, [self.lib.by_id['1']])
+        await player.command('播放林雪的歌', session='one')
+        self.assertGreater(len(player.queue), 1)
+
+    async def test_autoplay_shuffles_top_tracks_not_storage_order(self):
+        self.host.songs += [dict(song(100+i, f'作品{i}'), play_count=i) for i in range(30)]
+        self.lib.scan()
+        with patch('xiaozhi.services.music.songloft.random.shuffle', side_effect=lambda rows: rows.reverse()):
+            mix = self.lib.artist_mix(self.lib.by_id['1'])
+        self.assertEqual([t.title for t in mix], [f'作品{i}' for i in range(10, 30)])
+
+    async def test_cast_autoplay_observes_end_and_hands_off_distinct_songs_once(self):
+        player = self.enable_cast()
+        self.host.devices[0]['id'] = 'speaker-a'
+        self.host.results['songs'][1]['duration'] = 12
+        speaker = self.native_speaker(player)
+        now = 0
+        player.clock = lambda: now
+
+        async def tick(seconds):
+            nonlocal now
+            now += seconds
+            speaker.state = '0' if now % 12 == 0 else '1'
+
+        with patch('xiaozhi.services.music.cast_playback.asyncio', sleep=tick):
+            await player.command('播放帕莎女孩', session='one')
+            self.host.results['songs'] += [
+                dict(id=702, title='帕莎女孩 (Live)', artist='好烦'),
+                dict(id=703, title='晚风', artist='不同歌手'), None,
+                dict(id=704, title='晨光', artist='好烦', duration=12, url='private'),
+                dict(id=704, title='重复编号', artist='好烦'),
+                dict(id=705, title='暮色', artist='好烦', duration=12),
+                dict(title='没有编号', artist='好烦')]
+            await asyncio.wait_for(asyncio.gather(*player._tasks), 3)
+        self.assertEqual(now, 24)
+        self.assertEqual([q['keyword'] for q in self.host.queries], ['帕莎女孩', '好烦'])
+        self.assertEqual(self.host.casts[0]['id'], 701)
+        self.assertCountEqual([c['id'] for c in self.host.casts[1:]], [704, 705])
+        self.assertNotIn('private', str(self.host.casts))
+        self.assertFalse(player.queue or player.playing)
+
+    async def test_cast_autoplay_off_daily_and_missing_device_never_schedule(self):
+        player = self.enable_cast()
+        await player.command('播放帕莎女孩', session='one')
+        self.assertFalse(player._tasks)
+        self.host.devices[0]['id'] = 'speaker-a'
+        await player.command('播放日推', session='one')
+        self.assertFalse(player._tasks)
+        self.settings.music_autoplay = False
+        await player.command('播放帕莎女孩', session='one')
+        self.assertFalse(player._tasks)
+
+    async def test_cast_autoplay_does_not_restart_on_early_stop_pause_or_lost_state(self):
+        player = self.enable_cast()
+        self.host.devices[0]['id'] = 'speaker-a'
+        speaker = self.native_speaker(player)
+        for state in ('0', '2', 'unknown'):
+            now = 0
+            player.clock = lambda: now
+
+            async def tick(seconds):
+                nonlocal now
+                now += seconds
+                speaker.state = '1' if now == 4 else state
+
+            with patch('xiaozhi.services.music.cast_playback.asyncio', sleep=tick):
+                await player.command('播放帕莎女孩', session='one')
+                await asyncio.wait_for(asyncio.gather(*player._tasks), 3)
+            self.assertEqual(now, 8)
+        self.assertEqual(len(self.host.casts), 3)
+        self.assertEqual(len(self.host.queries), 3)
+
+    async def test_cast_autoplay_rechecks_target_stop_and_connection_before_handoff(self):
+        player = self.enable_cast()
+        speaker = self.native_speaker(player, '0')
+        self.host.results['songs'].append(dict(id=702, title='晨光', artist='好烦', duration=30))
+        for action in ('replace', 'stop', 'disconnect', 'busy'):
+            self.host.devices[0]['id'] = 'speaker-a'
+            speaker.state = '0'
+            with patch('xiaozhi.services.music.cast_playback.CastPlayback.finished', return_value=True):
+                await player.command('播放帕莎女孩', session='one')
+                tasks = list(player._tasks)
+                if action == 'replace':
+                    self.host.devices[0]['id'] = 'speaker-b'
+                elif action == 'stop':
+                    await player.stop(include_cast=True)
+                elif action == 'disconnect':
+                    player.speaker_changed()
+                else:
+                    speaker.state = '1'
+                await asyncio.wait_for(asyncio.gather(*tasks), 3)
+        self.assertEqual([c['id'] for c in self.host.casts], [701] * 4)
+
     async def test_disconnect_during_state_read_cannot_control_replacement_speaker(self):
         player = self.enable_cast()
         commands = []
@@ -987,7 +1095,7 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(player, 'play', new_callable=AsyncMock) as play:
             result = await player.command('播放家庭曲库中的木兰志，播放木兰志。', session='one')
             self.assertIn('木兰志', result['say'])
-            play.assert_awaited_once_with([self.lib.by_id['11']])
+            play.assert_awaited_once_with([self.lib.by_id['11']], single_request=True)
         self.assertFalse(self.host.queries or self.host.casts)
 
     async def test_home_miss_never_sends_to_online_or_model_even_on_followup(self):

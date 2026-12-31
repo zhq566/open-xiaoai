@@ -29,5 +29,6 @@
   "netease_metadata": true,
   "netease_live_search": false,
   "netease_speaker_cast": false,
+  "music_autoplay": true,
   "hermes_exe": ""
 }

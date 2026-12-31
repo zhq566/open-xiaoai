@@ -164,6 +164,7 @@ class MusicSettings:
     songloft_netease_metadata: bool = False
     songloft_netease_live_search: bool = False
     songloft_netease_cast: bool = False
+    music_autoplay: bool = True
     voice_recovery: bool = False
     pause_native_on_wake: bool = False
     title_corrections: dict = field(default_factory=dict)
@@ -209,6 +210,7 @@ class MusicPlayer:
         self.clock = clock
         self.replies = {**DEFAULT_REPLIES, **(settings.replies or {})}
         self.queue = []
+        self._single_request = False
         self.index = 0
         self.mode = "sequence"
         self.playing = False
@@ -345,7 +347,7 @@ class MusicPlayer:
         if not track.speaker_track:
             return result('搜索结果缺少可投放的单曲标识。')
         try:
-            problem = await asyncio.to_thread(self.library.client.check_speaker)
+            problem, device = await asyncio.to_thread(self.library.client.check_speaker)
             if turn != self._turn:
                 return result('')
             if problem:
@@ -367,22 +369,64 @@ class MusicPlayer:
                         return result('报歌名失败，未开始播放，请重新点歌。')
                     if self.library.stale or not self.session_active():
                         return result('点歌已失效，请重新点歌。')
-                send = self.library.client.send_daily if daily else self.library.client.send_to_speaker
-                HEALTH.emit('music_cast_request', daily=daily)
-                generation = self._speaker_generation
-                accepted, message = await asyncio.to_thread(send, track)
-                if accepted and generation == self._speaker_generation:
-                    # A receipt only opens a bounded window to check the actual speaker.
-                    # A new cast also supersedes any previous automatic resume.
-                    duration = track.speaker_track.get('duration') or 300
-                    lifetime = 2 * 3600 if daily else min(3600, max(60, duration + 60))
-                    self._cast_playback = CastPlayback(self.run_shell, self.clock() + lifetime)
-                HEALTH.emit('music_cast_accepted' if accepted else 'music_cast_unconfirmed')
+                accepted, message, cast = await self._send_cast(track, daily)
+                if cast and not daily and device and self.settings.music_autoplay and cast.duration:
+                    self._spawn(self._watch_cast(cast, device, track))
                 if accepted and not panel:
                     message = '' if announced else announcement
                 return result(message, accepted)
         except (requests.RequestException, ValueError):
             return result('未能确认音箱投放结果，请在 Songloft 中查看。')
+
+    async def _send_cast(self, track, daily=False):
+        # Caller holds the lock. Never retry an unconfirmed command.
+        send = self.library.client.send_daily if daily else self.library.client.send_to_speaker
+        HEALTH.emit('music_cast_request', daily=daily)
+        generation = self._speaker_generation
+        if self._cast_playback:
+            self._cast_playback.cancel_autoplay = True
+        accepted, message = await asyncio.to_thread(send, track)
+        cast = None
+        if accepted and generation == self._speaker_generation:
+            duration = track.speaker_track.get('duration') or 0
+            lifetime = 2 * 3600 if daily else min(3600, max(60, (duration or 300) + 60))
+            cast = CastPlayback(self.run_shell, self.clock() + lifetime, duration)
+            self._cast_playback = cast
+        HEALTH.emit('music_cast_accepted' if accepted else 'music_cast_unconfirmed')
+        return accepted, message, cast
+
+    def _can_continue_cast(self, cast):
+        return (self.recent_cast is cast and cast.connected and not cast.cancel_autoplay
+                and self.settings.music_autoplay and self.library.speaker_cast
+                and not self.library.stale and not self.playing)
+
+    async def _watch_cast(self, cast, device, first):
+        """Keep the original singer and one bounded batch, separate from the home queue."""
+        remaining = None
+        try:
+            while cast and self._can_continue_cast(cast):
+                if not await cast.finished(self.clock, self._lock, lambda: self._can_continue_cast(cast)):
+                    return
+                turn = self._turn
+                if remaining is None:
+                    remaining = await asyncio.to_thread(self.library.artist_mix, first)
+                if not remaining or not self._can_continue_cast(cast):
+                    return
+                started = self.clock()
+                problem, target = await asyncio.to_thread(self.library.client.check_speaker)
+                if problem or target != device:
+                    return
+                async with self._lock:
+                    # Stop, wake, replacement playback or a disconnect during lookup wins.
+                    if (not self._can_continue_cast(cast) or await cast.state() != 'idle'
+                            or not self._can_continue_cast(cast) or turn != self._turn or self.ducked
+                            or self.session_active() or self.clock() - started > 6):
+                        return
+                    _, _, cast = await self._send_cast(remaining.pop(0))
+                if not remaining:
+                    return
+        except (requests.RequestException, PermissionError, ValueError):
+            HEALTH.emit('music_cast_autoplay_failed')
 
     async def confirm_cast(self, query, track, *, panel=False):
         started, turn = self.clock(), self._turn
@@ -649,11 +693,17 @@ class MusicPlayer:
                 return dict(handled=True, say='', end=True)
             if not announced:
                 return dict(handled=True, say='报歌名失败，未开始播放，请重新点歌。', end=True)
-        await self.play(found.tracks)
+        tracks = found.tracks
+        single = found.kind == 'track' and (self.settings.backend == 'songloft' or not self.settings.music_autoplay)
+        if single:
+            tracks = [tracks[0]]
+            if self.settings.music_autoplay:
+                tracks.extend(self.library.artist_mix(tracks[0]))
+        await self.play(tracks, single_request=single)
         if trace is not None:
             trace.update(match_details(found), result='已启动家庭播放')
         HEALTH.emit("music_request", kind=found.kind, artist=found.artist, title=found.title,
-                    missing=found.missing_title, queue=len(found.tracks))
+                    missing=found.missing_title, queue=len(tracks))
         if announced:
             return dict(handled=True, say='', end=True, announced=True)
         if voice and not found.missing_title:
@@ -674,8 +724,9 @@ class MusicPlayer:
 
     # ---- playback -------------------------------------------------------
 
-    async def play(self, tracks, index=0):
+    async def play(self, tracks, index=0, *, single_request=False):
         async with self._lock:
+            self._single_request = single_request
             self.queue = list(tracks)
             self.index = index
             self.position = 0.0
@@ -873,7 +924,8 @@ class MusicPlayer:
                 self.pid = None
                 self.position = 0.0
                 return
-            if self.settings.voice_recovery and len(self.queue) == 1 and self.mode != 'repeat_one':
+            last = self._single_request and self.index == len(self.queue) - 1
+            if (last or (self.settings.voice_recovery and len(self.queue) == 1)) and self.mode != 'repeat_one':
                 self.playing = False
                 self.pid = None
                 self.position = 0.0

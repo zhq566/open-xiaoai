@@ -42,6 +42,18 @@ class CenterTests(unittest.TestCase):
         self.assertEqual(saved['title_corrections'], {})
         self.assertEqual(saved['music_attenuation'], 12)
 
+    def test_music_autoplay_defaults_on_and_survives_legacy_saves(self):
+        self.assertTrue(self.body.pop('music_autoplay'))
+        self.cfg.pop('music_autoplay')
+        self.assertTrue(options.current(self.cfg).music_autoplay)
+        saved = options.save(options.Change(**self.body, music_autoplay=False))
+        self.assertTrue(saved['pending'])
+        self.assertFalse(saved['music_autoplay'])
+        self.assertFalse(options.save(options.Change(**self.body))['music_autoplay'])
+        self.assertTrue(options.save(options.Change(**self.body, music_autoplay=True))['music_autoplay'])
+        with self.assertRaises(ValidationError):
+            options.Change(**self.body, music_autoplay='false')
+
     def test_speaker_cast_is_opt_in_and_scoped(self):
         self.assertFalse(self.body['netease_speaker_cast'])
         body = self.body | dict(songloft=True, netease_live_search=True, netease_speaker_cast=True)

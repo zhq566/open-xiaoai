@@ -247,6 +247,38 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.speaker.started()), 2)
         self.assertIsNot(self.player.current, first)
 
+    async def test_artist_mix_advances_then_stops_without_wrapping(self):
+        player = self.player
+        player.settings.backend = 'songloft'
+        found = player.library.find('勇气')
+        first, second = found.tracks[:2]
+        found.tracks = [first]
+        player.library.artist_mix = Mock(return_value=[second])
+        await player.play_found(found)
+        self.assertIs(player.current, first)
+        await self.finish_normally()
+        self.assertTrue(player.playing)
+        self.assertIs(player.current, second)
+        self.clock.now += 20
+        self.speaker.end(player.pid)
+        await self.settle()
+        self.assertFalse(player.playing)
+        self.assertIsNone(player.stream_ticket)
+        self.assertEqual(len(self.speaker.started()), 2)
+
+    async def test_disabled_autoplay_ends_single_song_but_keeps_explicit_repeat(self):
+        player = self.player
+        player.settings.music_autoplay = False
+        await player.command('播放梁静茹的勇气')
+        self.assertEqual(len(player.queue), 1)
+        await self.finish_normally()
+        self.assertFalse(player.playing)
+        await player.resume()
+        await player.command('单曲循环')
+        await self.finish_normally()
+        self.assertTrue(player.playing)
+        self.assertEqual(len(self.speaker.started()), 3)
+
     async def test_single_request_finishes_unless_repeat_one(self):
         self.player.settings.voice_recovery = True
         # The folder backend builds a longer queue. Songloft gives the player one track.

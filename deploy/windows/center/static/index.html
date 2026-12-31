@@ -294,6 +294,8 @@
               <p>开启后将自动包含已同步歌单，并可能发送音乐关键词至插件。</p>
               <button type="button" data-check="songloft">验证已保存的令牌</button>
               <p class="check-result" role="status"></p>
+              <label class="toggle">点歌后自动连播同歌手歌曲<input name="music_autoplay" type="checkbox" role="switch" /></label>
+              <p>默认开启。先播点的歌，再随机播放同一歌手的其他歌曲，优先热门。家庭曲库只在库内选歌；网易云单曲投放会按歌手名向插件检索。关闭后单曲播完即停，不影响歌单和每日推荐。保存后请全部重启。</p>
               <label class="toggle">实时命中后投放到 Songloft 音箱<input name="netease_speaker_cast" type="checkbox" role="switch" /></label>
               <p>需本地智能、启用 Songloft 和联网检索。语音点歌或手动投放同步单曲时，会联网核对歌名和歌手。请确认智能音箱插件（MIoT）只管理当前桥接的这一台音箱且没有分组。投放可能替换原播放；唤醒时会尝试临时暂停该音箱的原生播放，对话结束后继续。</p>
               <button type="button" data-check="speaker">检查投放音箱</button>

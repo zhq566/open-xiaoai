@@ -112,6 +112,7 @@ class Options(ModelSettings):
     netease_metadata: bool
     netease_live_search: bool
     netease_speaker_cast: bool = False
+    music_autoplay: bool = True
     title_corrections: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CORRECTIONS), max_length=40)
     music_model_help: bool = False
     music_model_rewrite: bool = False

@@ -89,6 +89,7 @@ def bridge():
         from music_options import DEFAULT_CORRECTIONS
         from song_history import SongHistory
         music.update(voice_recovery=mode == 'local',
+                     music_autoplay=settings.get('music_autoplay', True) is True,
                      song_history=SongHistory(RUN) if mode == 'local' else None,
                      # Use the private mixer's lowest level, never the master volume.
                      music_db=settings.get('music_attenuation', 10), duck_db=51 if mode == 'local' else 45,

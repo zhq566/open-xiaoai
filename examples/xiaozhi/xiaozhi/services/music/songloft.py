@@ -12,11 +12,12 @@ from urllib.parse import urlsplit
 import requests
 
 from xiaozhi.services.music.library import Found, MusicLibrary, Track, normalize, split_artists
-from xiaozhi.services.music.catalogue_match import Index as _Index, file_alias, key as _key
+from xiaozhi.services.music.catalogue_match import Index as _Index, file_alias, key as _key, version_info
 from xiaozhi.services.music import speaker_status
 
 NETEASE = "daily-recommendation"
 LIVE_SOURCE = "netease_live"
+AUTOPLAY_LIMIT = 20
 
 
 @dataclass
@@ -24,6 +25,48 @@ class CatalogueTrack(Track):
     source: str = "local"
     # Only a live result can carry a plugin identity. Not a bridge or library media ID.
     speaker_track: dict | None = field(default=None, repr=False)
+    # Ranking can change between the scan and the media identity check.
+    popularity: float = field(default=0, compare=False, repr=False)
+
+
+def _popularity(row):
+    for key in ('popularity', 'pop', 'hot', 'playCount', 'play_count'):
+        value = row.get(key)
+        if type(value) in (int, float) and 0 < value < float('inf'):
+            return value
+    return 0
+
+
+def _artist_mix(first, tracks):
+    """Shuffle a bounded set of distinct songs, never drift via a duet or a fuzzy match."""
+    artist = normalize(first.artist)
+    online = first.source == LIVE_SOURCE
+    original = _key(version_info(first.title)[0])
+    seen_ids = {first.speaker_track['id'] if online else first.id}
+    choices = {}
+    for track in tracks:
+        if artist not in map(normalize, track.artists):
+            continue
+        if online and not track.speaker_track:
+            continue
+        sid = track.speaker_track['id'] if online else track.id
+        base, version = version_info(track.title)
+        title = _key(base)
+        if version == 'special' or sid in seen_ids or title == original:
+            continue
+        seen_ids.add(sid)
+        # Prefer a regular recording to a live version, then retain source order.
+        if title not in choices or (version != 'live' and version_info(choices[title].title)[1] == 'live'):
+            choices[title] = track
+    # Preserve plugin relevance for unranked search results. Home index order
+    # only reflects storage/format preference, so break ties randomly there.
+    ranked = list(choices.values())
+    if not online:
+        random.shuffle(ranked)
+    ranked.sort(key=lambda t: t.popularity, reverse=True)
+    mix = ranked[:AUTOPLAY_LIMIT]
+    random.shuffle(mix)
+    return mix
 
 
 class SongloftClient:
@@ -58,6 +101,9 @@ class SongloftClient:
         return data["songs"]
 
     def check_speaker(self):
+        """Return the readiness error and the identity to pin for automatic handoffs."""
+        device = {}
+
         def read_devices():
             with self._request('GET', '/media-players', timeout=(1, 2)) as response:
                 if response.status_code in (401, 403):
@@ -67,11 +113,14 @@ class SongloftClient:
                 return response.json()
 
         try:
-            return speaker_status.check_speaker(read_devices)
+            problem = speaker_status.check_speaker(read_devices, ready=device.update)
+            identity = device.get('id')
+            valid = (isinstance(identity, str) and identity.strip()) or (type(identity) is int and identity > 0)
+            return problem, identity if valid else None
         except PermissionError:
-            return '请检查 Songloft 设备访问权限。'
+            return '请检查 Songloft 设备访问权限。', None
         except (requests.RequestException, ValueError):
-            return '未能读取音箱状态，请检查智能音箱插件。'
+            return '未能读取音箱状态，请检查智能音箱插件。', None
 
     def daily_first(self):
         """Read today's authorized list, without refreshing it or requesting media."""
@@ -183,7 +232,7 @@ def _live_track(index, row):
     album = row.get("album")
     return CatalogueTrack(f"live:{index}", "", "", row["title"].strip(), names,
                           album if isinstance(album, str) else "", source=LIVE_SOURCE,
-                          speaker_track=_speaker_track(row, names))
+                          speaker_track=_speaker_track(row, names), popularity=_popularity(row))
 
 
 def _metadata(found, source, speaker_cast):
@@ -265,7 +314,7 @@ class SongloftLibrary(MusicLibrary):
         # No upstream URL, path, cookie or plugin source_data is retained.
         return CatalogueTrack(str(sid), f"songloft/{sid}", ext, title,
                               split_artists(row.get("artist")), row.get("album") or "",
-                              duration=float(row.get("duration") or 0), source=source)
+                              duration=float(row.get("duration") or 0), source=source, popularity=_popularity(row))
 
     def scan(self):
         with self._scan_lock:
@@ -327,6 +376,29 @@ class SongloftLibrary(MusicLibrary):
         result = _metadata(online.lookup(key, shuffle), 'netease', self.speaker_cast)
         result.stages = found.stages + [_stage(result, 'netease')]
         return result
+
+    def artist_mix(self, first):
+        """Only expand an actual playback request. Never cross the home/plugin boundary."""
+        artist = normalize(first.artist)
+        if not artist or self.stale:
+            return []
+        if first.source == LIVE_SOURCE:
+            if (not self.speaker_cast or not first.speaker_track or len(first.artist) > 100
+                    or not first.artist.isprintable() or re.search(r'[/\\@]', first.artist)):
+                return []
+            rows = self.client.search_songs(first.artist)
+            tracks = []
+            for i, row in enumerate(rows):
+                try:
+                    tracks.append(_live_track(i, row))
+                except ValueError:
+                    continue
+        else:
+            with self._lock:
+                if first.source not in ('local', 'dav') or self.by_id.get(first.id) != first:
+                    return []
+                tracks = self._home.artists.get(artist, ())
+        return _artist_mix(first, tracks)
 
     def _search_live(self, keyword):
         rows = self.client.search_songs(keyword)
