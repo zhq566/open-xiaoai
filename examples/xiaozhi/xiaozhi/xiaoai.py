@@ -49,6 +49,8 @@ class XiaoAI:
     echo = None  # SubbandEchoCanceller, created on the first stereo frame
     echo_gain = 1.0
     _echo_seen = None
+    _output_at = None
+    reference_since = None  # first packet of the current continuous reference
     _music_peak = 0.0
     _music_until = -1  # end of delayed music and room tail in GlobalStream
     # GlobalStream input up to this sample may still carry (cancelled) playback.
@@ -124,6 +126,8 @@ class XiaoAI:
             # A mono interval or a stalled stream breaks sample alignment.
             # Never replay a previous capture's buffered audio or decisions.
             cls._music_peak = 0.0
+            cls._output_at = None
+            cls.reference_since = None
             cls._music_until = cls.echo_until = -1
             cls.echo = SubbandEchoCanceller(
                 taps=int(settings.get("taps", 8)),
@@ -132,8 +136,14 @@ class XiaoAI:
             cls.echo_gain = float(settings.get("output_gain", 64))
         music = cls._music_playing()
         cleaned = cls.echo.process(frames[:, 0], frames[:, 1], music=music, position=position)
-        cls._echo_seen = time.monotonic()
-        if cls.echo.reference_active(frames[:, 1], music):
+        now = time.monotonic()
+        if cls.reference_since is None or cls._echo_seen is None or now - cls._echo_seen > 0.5:
+            cls.reference_since = now
+        active = cls.echo.reference_active(frames[:, 1], music)
+        if active:
+            cls._output_at = now
+        cls._echo_seen = now
+        if active:
             # This packet's echo reaches the output one canceller delay later
             # and the room keeps ringing a little after that.
             hangover = int(APP_CONFIG.get("barge_in", {}).get("echo_vad_hangover_ms", 300)) * 16
@@ -172,6 +182,11 @@ class XiaoAI:
         return echo.near_end_ratio_db(window_s=0.096, slice_s=0.096, music=True, end=end)
 
     @classmethod
+    def output_times(cls):
+        # Use timestamps of actual loopback packets, never silence inferred from a stalled stream.
+        return cls._echo_seen, cls._output_at
+
+    @classmethod
     def echo_reference_live(cls):
         seen = cls._echo_seen
         return seen is not None and time.monotonic() - seen < ECHO_REFERENCE_STALE_S
@@ -181,6 +196,9 @@ class XiaoAI:
         record = json.loads(event)
         HEALTH.emit(record["event"], **record.get("fields", {}))
         if record['event'] in ('connected', 'disconnected'):
+            cls._echo_seen = cls._output_at = cls.reference_since = None
+            cls.speaker.status = 'idle'
+            EventManager.speaker_changed()
             music = get_music()
             if music and not music.loop.is_closed():
                 music.loop.call_soon_threadsafe(music.player.speaker_changed)
@@ -210,25 +228,30 @@ class XiaoAI:
 
         if event_type == "instruction" and event_data.get("NewLine"):
             line = json_decode(event_data.get("NewLine"))
-            if (
-                line
-                and line.get("header", {}).get("namespace") == "SpeechRecognizer"
-                and line.get("header", {}).get("name") == "RecognizeResult"
-            ):
+            header = (line or {}).get('header') or {}
+            namespace, name = header.get('namespace'), header.get('name')
+            dialog = header.get('dialog_id')
+            if namespace == 'SpeechRecognizer' and name == 'RecognizeResult':
                 payload = line.get("payload", {})
                 results = payload.get("results") or []
                 text = results[0].get("text") if results else ""
                 if payload.get("is_final"):
                     if text:
                         print(f"🔥 收到指令: {text}")
-                    await EventManager.on_native_final(text)
+                    await EventManager.on_native_final(text, dialog)
                 elif not text and not payload.get("is_vad_begin"):
                     print("🔥 唤醒小爱")
-                    EventManager.on_interrupt()
+                    EventManager.on_interrupt(dialog)
                 else:
-                    EventManager.on_native_speech()
+                    EventManager.on_native_speech(dialog)
+            elif namespace in ('AudioPlayer', 'PlaybackController', 'VideoPlayer'):
+                EventManager.on_native_media()
+            elif namespace == 'SpeechSynthesizer' and name == 'Speak':
+                EventManager.on_native_reply(dialog)
         elif event_type == "playing":
             get_speaker().status = event_data.lower()
+            if get_speaker().status == 'playing':
+                EventManager.on_native_media()
 
     @classmethod
     def __init_background_event_loop(cls):

@@ -3,6 +3,7 @@ import json
 import math
 import re
 import shlex
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -93,6 +94,7 @@ class NativeXiaomiTTS:
         self._generated_sizes = {}
         self._resume_music = False
         self._music_state_checked = False
+        self._native_takeover = False
         self._error = None
         self._session_key = ""
 
@@ -112,6 +114,7 @@ class NativeXiaomiTTS:
 
         self._token += 1
         token = self._token
+        self._native_takeover = False
         self._active = True
         self._aborted = False
         self._finish_requested = False
@@ -168,7 +171,10 @@ class NativeXiaomiTTS:
         await self._done_event.wait()
         return token == self._token and not self._aborted
 
-    async def abort(self):
+    async def abort(self, *, native=False):
+        if native:
+            self._native_takeover = True
+            self._resume_music = False
         if not self._active and not self._tasks_running():
             return
 
@@ -177,12 +183,7 @@ class NativeXiaomiTTS:
         self._token += 1
         await self._cancel_delayed_flush()
 
-        try:
-            await self.speaker.run_shell(
-                "busybox killall miplayer 2>/dev/null || true", timeout=2000
-            )
-        except Exception:
-            pass
+        await self._stop_miplayer()
 
         tasks = [self._generation_task, self._playback_task]
         for task in tasks:
@@ -269,6 +270,8 @@ class NativeXiaomiTTS:
                 audio_path, text = item
                 if not self._music_state_checked:
                     await self._pause_music_if_needed()
+                if token != self._token:
+                    return
 
                 started = asyncio.get_running_loop().time()
                 try:
@@ -327,10 +330,16 @@ class NativeXiaomiTTS:
         return min(self.settings.play_timeout_ms, adaptive_ms)
 
     async def _stop_miplayer(self):
-        try:
-            await self.speaker.run_shell(
-                "busybox killall miplayer 2>/dev/null || true", timeout=2000
+        # Native XiaoAI may already be speaking. Only stop our generated clips.
+        command = 'busybox killall miplayer 2>/dev/null || true'
+        if self._native_takeover:
+            command = (
+                'for p in $(pidof miplayer); do '
+                f"tr '\\000' '\\n' </proc/$p/cmdline 2>/dev/null | grep -qF {shlex.quote(self._FILE_PREFIX)} "
+                '&& kill "$p"; done; true'
             )
+        try:
+            await self.speaker.run_shell(command, timeout=2000)
         except Exception:
             pass
 
@@ -452,30 +461,35 @@ class NativeXiaomiTTS:
 
     async def _pause_music_if_needed(self):
         self._music_state_checked = True
-        # The music service holds an accepted cast across the whole dialog.
-        # A second owner could restart it after a panel or voice stop.
+        # Only the music service may resume a cast held across the whole dialog.
         from xiaozhi.ref import get_music
+        from xiaozhi.services.music.cast_playback import CastPlayback
         player = getattr(get_music(), 'player', None)
-        if player and player.recent_cast:
+        if player and (player.recent_cast or (player.settings.pause_native_on_wake
+                       and player.settings.voice_recovery and player.settings.songloft_netease_cast)):
             return
-        try:
-            result = await self.speaker.run_shell(
-                "/usr/bin/mphelper mute_stat", timeout=2000
-            )
-            self._resume_music = result.stdout.strip() == "1"
-            if self._resume_music:
-                await self.speaker.run_shell("/usr/bin/mphelper pause", timeout=2000)
-        except Exception:
-            self._resume_music = False
+        media = CastPlayback(self.speaker.run_shell, expires=0)
+        token = self._token
+
+        def current():
+            return token == self._token and not self._native_takeover
+
+        if await media.pause_for_wake(current) and current():
+            self._resume_music = media
 
     async def _restore_music_if_needed(self):
-        if not self._resume_music:
+        if not self._resume_music or self._native_takeover:
             return
-        self._resume_music = False
-        try:
-            await self.speaker.run_shell("/usr/bin/mphelper play", timeout=2000)
-        except Exception:
-            pass
+        from xiaozhi.ref import get_xiaoai
+        from xiaozhi.services.native_turn import output_quiet, wait_quiet
+        media, self._resume_music = self._resume_music, False
+        device = get_xiaoai()
+        token = self._token
+        def current():
+            return token == self._token and not self._native_takeover and not self._aborted
+
+        if getattr(device, 'mode', None) == 'xiaoai' and await wait_quiet(device, current, quiet_s=1.5, timeout=5):
+            await media.restore(lambda: current() and output_quiet(device, 0, 1.5, time.monotonic()))
 
     async def _delete_audio_file(self, audio_path):
         self._generated_files.discard(audio_path)

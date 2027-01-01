@@ -22,6 +22,8 @@ from types import SimpleNamespace
 import requests
 
 from xiaozhi.services.audio.health import HEALTH
+from xiaozhi.ref import get_xiaoai
+from xiaozhi.services.native_turn import wait_quiet, output_quiet
 from xiaozhi.services.music.cast_playback import CastPlayback
 from xiaozhi.services.music.intent import Intent, clean, parse, voice_song
 
@@ -65,9 +67,16 @@ fi
 amixer cget name=xqmusicvol >/dev/null 2>&1 || head -c 3840 /dev/zero | ALSA_CONFIG_PATH=$d/alsa.conf aplay -q -t raw -f S16_LE -r 48000 -c 2 - 2>/dev/null
 """
 
-START = """
-[ -s pid ] && kill $(cat pid) 2>/dev/null
+# Retire a suspended decoder without briefly making it audible again. Leave
+# normal players on their existing graceful shutdown path.
+STOP_PLAYER = """
+for p in $(pidof xqmusic); do
+  if grep -q '^State:.*T' /proc/$p/status 2>/dev/null; then kill -9 "$p"; fi
+done
 killall xqmusic 2>/dev/null
+"""
+
+START = STOP_PLAYER + """
 amixer -q cset name=xqmusicvol {volume}
 ALSA_CONFIG_PATH=/tmp/xq-music/alsa.conf ./xqmusic -f {url} >/dev/null 2>&1 </dev/null &
 echo $! > pid
@@ -84,9 +93,7 @@ done
 echo running
 """
 
-STOP = """
-cd /tmp/xq-music 2>/dev/null && [ -s pid ] && kill $(cat pid) 2>/dev/null
-killall xqmusic 2>/dev/null
+STOP = STOP_PLAYER + """
 rm -f /tmp/xq-music/pid
 i=0
 while pidof xqmusic >/dev/null; do
@@ -96,6 +103,23 @@ while pidof xqmusic >/dev/null; do
 done
 exit 0
 """
+
+# Hold the decoder, stream and exact position even for non-seekable Songloft
+# tracks. Never signal a pid that no longer identifies our own player.
+OWN_PLAYER = '''p={pid}
+[ "$(cat /tmp/xq-music/pid)" = "$p" ] && [ "$(readlink /proc/$p/exe)" = /tmp/xq-music/xqmusic ] || exit 1
+'''
+FREEZE = OWN_PLAYER + '''kill -STOP "$p" || exit 1
+i=0
+while [ $i -lt 10 ]; do
+  grep -q '^State:.*T' /proc/$p/status && exit 0
+  sleep 0.02
+  i=$((i+1))
+done
+exit 1'''
+THAW = OWN_PLAYER + '''grep -q '^State:.*T' /proc/$p/status || exit 1
+[ "$(/usr/bin/mphelper mute_stat)" = 0 ] || exit 1
+amixer -q cset name=xqmusicvol {volume} && kill -CONT "$p"'''
 
 # Where the speaker reaches the bridge (the address its client connected to).
 BRIDGE_ADDRESS = (
@@ -232,12 +256,36 @@ class MusicPlayer:
         self.pending = None
         self._turn = 0
         self.announce = None  # Bound only by the local voice bridge, never by a panel request.
+        self._native_owner = None
+        self._voice_blocked = lambda: False
+        self._wake_revision = 0
+
+    @property
+    def voice_blocked(self):
+        return self._voice_blocked()
 
     # ---- state ----------------------------------------------------------
+
+    def cancel_native_resume(self):
+        self._wake_revision += 1
+        cast = self._cast_playback
+        if cast and cast.paused_here:
+            cast.paused_here = False
+            cast.cancel_autoplay = True
+            if not cast.expires:
+                self._cast_playback = None
+            HEALTH.emit('music_cast_left_paused')
+
+    def native_media_changed(self, previous):
+        # A new media event revokes authority even if it is paused again later.
+        if self.cast_paused and self._cast_playback is previous:
+            self.cancel_native_resume()
+            self._cast_playback = None
 
     def speaker_changed(self):
         # A new connection may lead to another device. Never resume across it.
         self._speaker_generation += 1
+        self._native_owner = None
         if self._cast_playback:
             self._cast_playback.connected = False
         self._cast_playback = None
@@ -383,11 +431,12 @@ class MusicPlayer:
         send = self.library.client.send_daily if daily else self.library.client.send_to_speaker
         HEALTH.emit('music_cast_request', daily=daily)
         generation = self._speaker_generation
+        owner = self._native_owner
         if self._cast_playback:
             self._cast_playback.cancel_autoplay = True
         accepted, message = await asyncio.to_thread(send, track)
         cast = None
-        if accepted and generation == self._speaker_generation:
+        if accepted and generation == self._speaker_generation and self._native_owner is owner:
             duration = track.speaker_track.get('duration') or 0
             lifetime = 2 * 3600 if daily else min(3600, max(60, (duration or 300) + 60))
             cast = CastPlayback(self.run_shell, self.clock() + lifetime, duration)
@@ -429,6 +478,8 @@ class MusicPlayer:
             HEALTH.emit('music_cast_autoplay_failed')
 
     async def confirm_cast(self, query, track, *, panel=False):
+        if panel:
+            self.reset_turn()  # an explicit selection cancels any pending automatic resume
         started, turn = self.clock(), self._turn
         changed = dict(handled=True, say='投放曲目有变化，请重新点歌。', end=True)
         current = await asyncio.to_thread(self.library.resolve, query)
@@ -495,10 +546,19 @@ class MusicPlayer:
     async def command(self, text, names=(), session='', *, trace=None):
         """Follow-ups belong to one short-lived voice turn, never to a search or MCP call."""
         intent = parse(text, names)
+        if self.voice_blocked and (not intent or intent.action != 'stop'):
+            return dict(handled=True, say='', end=False)
         recovery = self.settings.backend == 'songloft' and self.settings.voice_recovery
         pending = self.pending if recovery and self.awaiting() and self.pending[1] == session else None
         self.reset_turn()
         turn = self._turn
+        if recovery and session and (not intent or intent.action == 'play'):
+            intent = voice_song(text, names, soundtracks=bool(self.settings.rewrite_song)) or intent
+        # A replacement request supersedes the old song even if lookup fails.
+        if self.cast_paused and intent and (intent.action in ('daily', 'next', 'prev', 'clarify_song')
+                                            or (intent.action == 'play' and not intent.resume
+                                                and (intent.explicit or intent.music))):
+            self.cancel_native_resume()
         if intent and intent.action == 'daily':
             if trace is not None:
                 trace.update(query=intent.query, source='netease', kind='daily', result='每日推荐未投放')
@@ -507,15 +567,13 @@ class MusicPlayer:
             if self.playing:
                 return dict(handled=True, say='家庭曲库正在播放，请先停止播放再投放。', end=True)
             return await self._daily(turn)
-        if recovery and session and (not intent or intent.action == 'play'):
-            intent = voice_song(text, names, soundtracks=bool(self.settings.rewrite_song)) or intent
-            if intent and intent.action == 'confirm_title':
-                if pending:
-                    return dict(handled=True, say='请重新唤醒后说播放加歌名。', end=True)
-                # A clipped phrase isn't enough authority to search online or start playback.
-                if trace is not None:
-                    trace['query'] = intent.query
-                return self._ask(session, intent.query, f'是否播放“{intent.query}”？', intent)
+        if intent and intent.action == 'confirm_title':
+            if pending:
+                return dict(handled=True, say='请重新唤醒后说播放加歌名。', end=True)
+            # A clipped phrase isn't enough authority to search online or start playback.
+            if trace is not None:
+                trace['query'] = intent.query
+            return self._ask(session, intent.query, f'是否播放“{intent.query}”？', intent)
         if intent and (intent.action == 'clarify_song' or (intent.clipped and not (recovery and session))):
             return dict(handled=True, say='听到了两个点歌请求，请只说一个完整歌名。', end=True)
         try:
@@ -632,7 +690,10 @@ class MusicPlayer:
             if intent.home_only:
                 found = self.library.resolve(intent.query, home_only=True)
             elif self.library.live_search and intent.explicit:
+                turn = self._turn
                 found = await asyncio.to_thread(self.library.resolve, intent.query)
+                if turn != self._turn:
+                    return dict(handled=True, say='', end=True)
             else:
                 found = self.library.resolve(intent.query, allow_live=False)
         else:
@@ -725,7 +786,10 @@ class MusicPlayer:
     # ---- playback -------------------------------------------------------
 
     async def play(self, tracks, index=0, *, single_request=False):
+        turn = self._turn
         async with self._lock:
+            if turn != self._turn:
+                raise MusicError('播放请求已失效')
             self._single_request = single_request
             self.queue = list(tracks)
             self.index = index
@@ -754,7 +818,124 @@ class MusicPlayer:
             self._failures = 0
             await self._start(offset)
 
+    def take_over(self, turn, current, device, voice_blocked=lambda: False):
+        """Run on the music loop, invalidate outstanding searches before any await."""
+        self.reset_turn()
+        self._voice_blocked = voice_blocked
+        self._wake_revision += 1
+        self._native_owner = turn
+        if self._cast_playback:
+            self._cast_playback.cancel_autoplay = True
+            # Never let the volume watchdog resume a cast from an older conversation.
+            self._cast_playback.paused_here = False
+        self.ducked = False
+        return self._spawn(self._native_pause(turn, current, device, self._turn, self._speaker_generation))
+
+    async def _native_pause(self, turn, current, device, revision, generation):
+        """Suspend on wake; recheck ownership after every remote read before playing."""
+        def valid():
+            return (self._native_owner is turn and current() and generation == self._speaker_generation
+                    and revision == self._turn and not turn.blocked)
+
+        def can_resume():
+            since = getattr(device, 'reference_since', None)
+            return (valid() and (since is None or since <= paused_at)
+                    and turn.decision(paused_at, device.output_times()) is True)
+
+        pid = token = cast = None
+        try:
+            async with self._lock:
+                if self._native_owner is not turn or generation != self._speaker_generation:
+                    return
+                if self.playing:
+                    self.position = self.elapsed()
+                    self._token += 1  # invalidate end-of-song, including an end already queued
+                    token, pid = self._token, self.pid
+                    self.playing = False
+                    self.pid = None
+                    if not pid:
+                        await self._discard_home()
+                        return
+                    if not valid():
+                        return
+                    result = await self.run_shell(FREEZE.format(pid=pid), 1200)
+                    if result.exit_code != 0:
+                        HEALTH.emit('music_native_pause_failed')
+                        return
+                else:
+                    cast = self.recent_cast
+                    if not cast:
+                        # A previous bridge process may have left xqmusic behind.
+                        if await self._left_playing() and generation == self._speaker_generation:
+                            await self._discard_home()
+                        return
+
+                    def can_pause():
+                        return valid() and turn.final_at is None and self.recent_cast is cast
+
+                    if not can_pause() or not await cast.pause_for_wake(can_pause):
+                        return
+                    cast.paused_here = False  # only this task can restore it
+                paused_at = self.clock()
+                HEALTH.emit('music_native_pause', source='cast' if cast else 'home')
+
+            while valid() and not self.playing and (cast is not None or token == self._token):
+                decision = turn.decision(paused_at, device.output_times())
+                if decision is False:
+                    return
+                if decision is None:
+                    await asyncio.sleep(0.15)
+                    continue
+                async with self._lock:
+                    if not valid() or self.playing or (not cast and self._token != token):
+                        return
+                    if cast:
+                        if self.recent_cast is not cast:
+                            return
+                        cast.paused_here = True
+                        try:
+                            await cast.restore(lambda: self.recent_cast is cast and can_resume())
+                        finally:
+                            cast.paused_here = False
+                        return
+                    if await CastPlayback(self.run_shell, expires=0).state() != 'idle':
+                        return
+                    if not can_resume():
+                        return
+                    result = await self.run_shell(THAW.format(pid=pid, volume=self._level(False)), 1200)
+                    if result.exit_code or not valid():
+                        return
+                    self.pid, self.playing = pid, True
+                    self.offset, self.started_at = self.position, self.clock()
+                    self._spawn(self._watch(token, pid, self.current))
+                    HEALTH.emit('music_native_resume', position=round(self.position, 1))
+                    return
+        except Exception as error:
+            HEALTH.emit('music_native_pause_failed', reason=type(error).__name__)
+        finally:
+            async with self._lock:
+                if (pid and token == self._token and not self.playing
+                        and generation == self._speaker_generation):
+                    await self._discard_home()
+                if self._native_owner is turn:
+                    self._native_owner = None
+                    if cast and self._cast_playback is cast and turn.blocked:
+                        # Media commands may have replaced the track; the old receipt
+                        # no longer authorizes a subsequent pause, stop or resume.
+                        self._cast_playback = None
+
+    async def _discard_home(self):
+        self.stream_ticket = None
+        try:
+            if (await self.run_shell(STOP, 1500)).exit_code:
+                raise MusicError('停止未确认')
+            HEALTH.emit('music_native_hold', position=round(self.position, 1))
+        except Exception:
+            HEALTH.emit('music_native_stop_failed')
+            await self._set_levels([0])  # fail quiet, never change the master volume
+
     async def stop(self, *, include_cast=False):
+        self._wake_revision += 1
         self.reset_turn()
         async with self._lock:
             cast = self.recent_cast
@@ -902,7 +1083,7 @@ class MusicPlayer:
                 await self.run_shell(STOP, 5000)
                 break
         async with self._lock:
-            if token != self._token:
+            if token != self._token or self._native_owner is not None:
                 return
             self.stream_ticket = None
             if self.clock() - last_confirmed >= PLAYBACK_STALE_S:
@@ -945,10 +1126,15 @@ class MusicPlayer:
 
     async def duck(self, *, hold=True):
         """Request quiet playback even if a song starts after listening begins."""
+        if hold:
+            self._wake_revision += 1
+        revision = self._wake_revision
         self._duck_until = self.clock() + self.settings.duck_hold_s if hold else 0.0
         first = not self.ducked
         self.ducked = True
         async with self._lock:
+            if revision != self._wake_revision:
+                return False
             if self.playing and self.ducked:
                 # Write the target directly: replaying a fade from full volume
                 # would briefly turn the music UP on each listening turn.
@@ -969,17 +1155,42 @@ class MusicPlayer:
                     cast = CastPlayback(self.run_shell, expires=0)
                     self._cast_playback = cast  # speaker_changed invalidates in-flight reads
                 if cast:
-                    paused = await cast.pause_for_wake()
-                    if not cast.connected or paused is False:
+                    def current():
+                        return (revision == self._wake_revision and cast.connected and self.ducked
+                                and self._cast_playback is cast)
+                    paused = await cast.pause_for_wake(current)
+                    if not current():
+                        cast.paused_here = False
+                        return False
+                    if paused is False:
                         return False
                     if cast.paused_here and cast.expires == 0:
                         HEALTH.emit('music_native_wake_pause')
 
     async def unduck(self):
+        revision = self._wake_revision
+        cast = self._cast_playback if self.cast_paused else None
+        device = get_xiaoai()
+        check = cast is not None and getattr(device, 'mode', None) == 'xiaoai'
+
+        def current():
+            return (cast is not None and revision == self._wake_revision and self._cast_playback is cast
+                    and cast.connected and cast.paused_here and not self.playing and not self.session_active())
+
+        if check:
+            if not self.ducked or not current():
+                return
+            if not await wait_quiet(device, current, quiet_s=1.5, timeout=5):
+                if current():
+                    self.cancel_native_resume()
+                    self.ducked = False
+                return
         async with self._lock:
             # A new session may have started while we waited for the player.
-            if not self.ducked or self.session_active():
+            if revision != self._wake_revision or not self.ducked or self.session_active():
                 return
+            if self.cast_paused and self._cast_playback is not cast:
+                return  # a pause was confirmed while waiting for the lock; watchdog will retry
             self.ducked = False
             if self.playing:
                 start, end = self._level(True), self._level(False)
@@ -989,12 +1200,11 @@ class MusicPlayer:
                 else:
                     self.ducked = True  # Retry the restore on the next idle check.
 
-            elif self.cast_paused:
-                cast = self._cast_playback
-                await cast.restore(lambda: self._cast_playback is cast and not self.ducked
-                                   and not self.session_active())
-                if self.cast_paused:
-                    self.ducked = True
+            elif cast and self.cast_paused and current():
+                await cast.restore(lambda: current() and not self.ducked and
+                                   (not check or output_quiet(device, 0, 1.5, time.monotonic())))
+                if self.cast_paused and revision == self._wake_revision:
+                    self.cancel_native_resume()
 
     async def _set_levels(self, levels):
         script = " && sleep 0.05 && ".join(f"amixer -q cset name=xqmusicvol {v}" for v in levels)

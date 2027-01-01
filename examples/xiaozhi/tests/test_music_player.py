@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import xiaozhi.event as event_module
 from xiaozhi.event import Step
+from xiaozhi.services.native_turn import NativeTurn
 from xiaozhi.services.audio.kws import _KWS
 from xiaozhi.services.music import MusicService
 from xiaozhi.services.music.player import PLAYBACK_STALE_S, WAIT_S, MusicPlayer, MusicSettings, softvol
@@ -33,12 +34,18 @@ class FakeSpeaker:
         self.left = ""  # a song still playing from before a restart
 
         self.polls = []  # scripted replies before the final end notification
+        self.media = '0'
+        self.freeze_code = 0
 
     def end(self, pid):
         self.ended.setdefault(pid, asyncio.Event()).set()
 
     async def __call__(self, script, timeout=10000):
         self.scripts.append(script)
+        if script == '/usr/bin/mphelper mute_stat':
+            return SimpleNamespace(stdout=self.media, exit_code=0)
+        if 'kill -STOP' in script:
+            return SimpleNamespace(stdout='', exit_code=self.freeze_code)
         if "netstat" in script:
             return SimpleNamespace(stdout="192.168.5.10:4399\n", stderr="", exit_code=0)
         if "echo $! > pid" in script:
@@ -156,6 +163,103 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.player.command("播放狂飙"))["handled"])
         result = await self.player.command("播放梁静茹的情歌")
         self.assertEqual(result["say"], "没找到情歌，先放梁静茹的歌。")
+
+    async def native_wake(self, *, silent=False):
+        await self.player.command('播放梁静茹的勇气')
+        self.clock.now += 67
+        pid = self.player.pid
+        self.sound = None
+        device = SimpleNamespace(output_times=lambda: (self.clock.now, self.sound))
+        turn = NativeTurn('A', 6, self.clock)
+        task = self.player.take_over(turn, lambda: True, device)
+        await self.settle()
+        self.assertFalse(self.player.playing)
+        self.assertEqual(self.player.position, 67)
+        self.assertTrue(any('kill -STOP' in s and f'p={pid}' in s for s in self.speaker.scripts))
+        self.speaker.end(pid)  # a late end from the old watcher cannot advance the queue
+        await self.settle()
+        self.assertEqual(len(self.speaker.started()), 1)
+        self.speaker.ended.pop(pid, None)
+        self.clock.now += 1
+        if not silent:
+            turn.final('现在几点了')
+        return turn, task
+
+    async def test_native_short_answer_resumes_same_process_only_after_real_silence(self):
+        turn, task = await self.native_wake()
+        self.clock.now += 4  # delayed reply, not a reason to resume
+        await asyncio.sleep(.2)
+        self.assertFalse(self.player.playing)
+        self.sound = self.clock.now
+        self.clock.now += 1
+        await asyncio.sleep(.2)
+        self.assertFalse(self.player.playing)
+        self.clock.now += 1
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(self.player.pid, self.speaker.pid)
+        self.assertTrue(self.player.playing)
+        self.assertEqual(self.player.elapsed(), 67)
+        self.assertEqual(len(self.speaker.started()), 1)
+        self.assertTrue(any('kill -CONT' in s for s in self.speaker.scripts))
+
+    async def test_silent_native_wake_recovers_after_listen_deadline(self):
+        turn, task = await self.native_wake(silent=True)
+        self.clock.now += 8
+        await asyncio.wait_for(task, 1)
+        self.assertTrue(self.player.playing)
+
+    async def test_native_media_or_ambiguous_state_never_restarts(self):
+        for state in ('1', '2', 'unknown'):
+            with self.subTest(state=state):
+                turn, task = await self.native_wake()
+                self.speaker.media = state
+                self.sound = self.clock.now + 1
+                self.clock.now += 4
+                await asyncio.wait_for(task, 1)
+                self.assertFalse(self.player.playing)
+                self.assertIn('killall xqmusic', self.speaker.scripts[-1])
+                self.assertFalse(any('kill -CONT' in s for s in self.speaker.scripts))
+                self.speaker.scripts.clear()
+
+    async def test_native_resume_revoked_by_stop_or_another_wake(self):
+        for action in ('stop', 'new_wake', 'reconnect', 'new_track', 'media'):
+            with self.subTest(action=action):
+                turn, task = await self.native_wake()
+                if action == 'stop':
+                    await self.player.stop()
+                elif action == 'new_wake':
+                    self.player.reset_turn()
+                elif action == 'new_track':
+                    await self.player.play([self.player.current])
+                elif action == 'media':
+                    turn.blocked = True
+                else:
+                    self.player.speaker_changed()
+                self.sound = self.clock.now + 1
+                self.clock.now += 4
+                await asyncio.wait_for(task, 1)
+                self.assertEqual(self.player.playing, action == 'new_track')
+                self.assertFalse(any('kill -CONT' in s for s in self.speaker.scripts))
+                self.speaker.scripts.clear()
+
+    async def test_late_voice_music_request_stays_blocked_until_new_bridge_input(self):
+        blocked = True
+        turn = NativeTurn('A', 5, self.clock)
+        task = self.player.take_over(turn, lambda: True, None, lambda: blocked)
+        await task  # no current song, but a previous lookup may still return
+        for session in ('previous', ''):
+            await self.player.command('播放梁静茹的勇气', session=session)
+        self.assertFalse(self.speaker.started())
+        blocked = False
+        await self.player.command('播放梁静茹的勇气', session='new')
+        self.assertTrue(self.player.playing)
+
+    async def test_unconfirmed_native_pause_stops_only_home_player(self):
+        self.speaker.freeze_code = 1
+        turn, task = await self.native_wake()
+        await task
+        self.assertIn('killall xqmusic', self.speaker.scripts[-1])
+        self.assertFalse(any('mphelper play' in s for s in self.speaker.scripts))
 
     async def test_stop_and_resume_an_mp3_where_it_was(self):
         await self.player.command("播放梁静茹的勇气")
@@ -601,7 +705,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.goodbye.assert_awaited_once()  # ended by the timeout, as usual
         self.music.on_session_end.assert_awaited()
 
-    async def test_native_wake_holds_music_until_final_or_timeout(self):
+    async def test_native_wake_pauses_music_and_does_not_restore_at_final(self):
         from xiaozhi.xiaoai import XiaoAI
 
         async def recognize(results, final=False):
@@ -613,8 +717,11 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         speaker = FakeSpeaker()
         music = MusicService(MusicSettings(enabled=True, index_path=''), asyncio.get_running_loop(),
                              speaker, session_active=self.manager.session_active)
-        music.player.playing = True
+        music.player.playing, music.player.pid = True, 101
+        self.xiaozhi.ignore_tts_until_stt = Mock()
+        device = SimpleNamespace(output_times=lambda: (clock.now, None))
         with (patch('xiaozhi.xiaoai.EventManager', self.manager), patch('xiaozhi.event.get_music', return_value=music),
+              patch('xiaozhi.event.get_xiaoai', return_value=device),
               patch('xiaozhi.event.time', monotonic=clock), patch('xiaozhi.services.music.player.HEALTH'),
               patch.object(self.manager, 'start_session'),
               patch.dict(event_module.APP_CONFIG['wakeup'], {'timeout': 20, 'before_wakeup': AsyncMock(return_value=True)})):
@@ -623,7 +730,11 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             await self.manager._EventManager__start_session(self.manager.session_id, Step.on_interrupt)
             await asyncio.sleep(0)
             self.vad.resume.assert_not_called()
-            self.assertEqual(speaker.volumes(), [softvol(20)])
+            self.assertFalse(music.player.playing)
+            self.assertTrue(any('kill -STOP' in s for s in speaker.scripts))
+            self.xiaozhi.ignore_tts_until_stt.assert_called_once()
+            self.xiaozhi.abort_tts_output.assert_awaited_once_with(native=True)
+            self.xiaozhi.protocol.send_abort_speaking.assert_awaited_once()
             clock.now += 15
             await recognize([{'text': '现在'}])
             clock.now += 10
@@ -633,7 +744,8 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             watchdog = asyncio.create_task(music.player.watchdog(interval=0.01))
             self.addCleanup(watchdog.cancel)
             await asyncio.sleep(0.05)
-            self.assertEqual(speaker.volumes()[-1], 255)
+            self.assertFalse(music.player.playing)
+            self.assertFalse(any('kill -CONT' in s for s in speaker.scripts))
             await recognize([])
             clock.now += 21  # No final recognition message.
             self.assertFalse(self.manager.session_active())

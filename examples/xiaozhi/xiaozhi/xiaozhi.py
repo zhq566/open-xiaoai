@@ -250,7 +250,7 @@ class XiaoZhi:
 
     def _on_incoming_audio(self, data):
         """接收音频数据回调"""
-        if self.tts_output_mode == "native_xiaomi" or self._tts_gate:
+        if self.tts_output_mode == "native_xiaomi" or self._tts_gate or EventManager.native_block is True:
             return
         if self.device_state == DeviceState.SPEAKING:
             self.audio_codec.write_audio(data)
@@ -284,13 +284,16 @@ class XiaoZhi:
     async def _handle_tts_message(self, data):
         """处理TTS消息"""
         state = data.get("state", "")
-        if self._tts_gate:
+        if self._tts_gate or EventManager.native_block is True:
             if state in ("start", "sentence_start", "stop"):
                 print(f"🔇 丢弃被打断回答的播报: {state} {data.get('text', '')}")
             return
         if state == "start":
             if self.tts_output_mode == "native_xiaomi":
                 await self.native_tts.start(data.get("session_id"))
+                if EventManager.native_block is True:
+                    await self.native_tts.abort(native=True)
+                    return
             EventManager.on_tts_start(data.get("session_id"))
             self.schedule(lambda: self._handle_tts_start())
         elif state == "stop":
@@ -341,7 +344,7 @@ class XiaoZhi:
             if self._native_finish_task is current_task:
                 self._native_finish_task = None
 
-    async def abort_tts_output(self):
+    async def abort_tts_output(self, *, native=False):
         if self.tts_output_mode != "native_xiaomi":
             return
         finish_task = self._native_finish_task
@@ -349,10 +352,12 @@ class XiaoZhi:
         if finish_task and not finish_task.done():
             finish_task.cancel()
             await asyncio.gather(finish_task, return_exceptions=True)
-        await self.native_tts.abort()
+        await self.native_tts.abort(native=native)
 
     def _handle_tts_start(self):
         """处理TTS开始事件"""
+        if self._tts_gate or EventManager.native_block is True:
+            return  # queued before a takeover
         if (
             self.device_state == DeviceState.IDLE
             or self.device_state == DeviceState.LISTENING
@@ -365,6 +370,8 @@ class XiaoZhi:
 
     def _handle_stt_message(self, data):
         """处理STT消息"""
+        if EventManager.native_block is True:
+            return  # stale STT must not reopen the TTS gate
         text = data.get("text", "")
         if text:
             print(f"💬 我说：{text}")

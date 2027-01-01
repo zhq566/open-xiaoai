@@ -77,8 +77,8 @@ class CastPlayback:
                 return state
         return state
 
-    async def pause_for_wake(self):
-        """Return False only if we saw playing but couldn't confirm a pause."""
+    async def pause_for_wake(self, still_current=lambda: True):
+        """True: paused here; None: already quiet; False: unsafe or unknown."""
         if self.paused_here:
             return True
         state = await self.state()
@@ -86,7 +86,9 @@ class CastPlayback:
             if state == 'idle':
                 self.expires = 0
             HEALTH.emit('music_cast_pause_skipped', reason=state)
-            return
+            return False if state == 'unknown' else None
+        if not still_current():
+            return False
         reply = await self._command('pause')
         # Firmware may return either an empty successful shell result or a
         # JSON acknowledgement. Require the actual transition in both cases.

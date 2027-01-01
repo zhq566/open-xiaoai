@@ -61,6 +61,18 @@ class FakeSpeaker:
 
 
 class NativeXiaomiTTSTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_takeover_only_stops_bridge_clips_without_restarting_media(self):
+        speaker = FakeSpeaker(block_playback=True)
+        pipeline = NativeXiaomiTTS(speaker, self.settings())
+        await pipeline.start('s')
+        await pipeline.add_text('小七还在说话。')
+        await asyncio.wait_for(speaker.play_started.wait(), 1)
+        pipeline._resume_music = True
+        await pipeline.abort(native=True)
+        self.assertFalse(pipeline.active)
+        self.assertTrue(any('/proc/$p/cmdline' in s and pipeline._FILE_PREFIX in s for s in speaker.commands))
+        self.assertFalse(any('killall miplayer' in s or 'mphelper play' in s for s in speaker.commands))
+
     def settings(self, **overrides):
         values = {
             "target_chars": 10,

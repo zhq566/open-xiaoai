@@ -439,6 +439,32 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         player.run_shell = run
         return speaker
 
+    async def test_native_turn_only_restores_a_confirmed_unchanged_cast(self):
+        from xiaozhi.services.native_turn import NativeTurn
+        player = self.enable_cast()
+        now = [1000.0]
+        player.clock = lambda: now[0]
+        for initial, text, expected in [('1', '打开客厅灯', True), ('1', '播放音乐', False),
+                                        ('1', '停止播放', False), ('2', '几点了', False)]:
+            with self.subTest(initial=initial, text=text):
+                speaker = self.native_speaker(player, initial)
+                result = await player.command('播放日推', session='A')
+                self.assertTrue(result['accepted'])
+                turn = NativeTurn('A', 6, player.clock)
+                device = SimpleNamespace(output_times=lambda: (now[0], now[0] - 2))
+                task = player.take_over(turn, lambda: True, device)
+                await asyncio.sleep(0)
+                self.assertEqual('pause' in speaker.calls, initial == '1')
+                self.assertFalse(player.cast_paused)
+                now[0] += 1
+                turn.final(text)
+                now[0] += 4
+                await asyncio.wait_for(task, 1)
+                self.assertEqual('play' in speaker.calls, expected)
+                self.assertFalse(player.cast_paused)
+                if turn.blocked:
+                    self.assertIsNone(player.recent_cast)
+
     async def test_native_pause_requires_local_voice_and_cast_opt_in(self):
         player = self.enable_cast()
         speaker = self.native_speaker(player)
@@ -689,6 +715,16 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(path.startswith('/sub/api/v1/songs/') for _, path in self.host.calls))
         with self.assertRaises(ValueError):
             self.lib.open_media(self.lib.resolve('帕莎女孩').tracks[0], False, None)
+
+    async def test_platform_song_request_revokes_pause_even_when_not_found(self):
+        player = self.enable_cast()
+        self.settings.pause_native_on_wake = True
+        speaker = self.native_speaker(player)
+        await self.service.on_wake()
+        self.assertTrue(player.cast_paused)
+        await player.command('用网易云播放一首没有收录的歌', session='local')
+        await self.service.on_session_end()
+        self.assertNotIn('play', speaker.calls)
 
     async def test_platform_phrasing_cast_through_local_voice_http(self):
         self.enable_cast()

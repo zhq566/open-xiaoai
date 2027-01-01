@@ -18,6 +18,7 @@ from xiaozhi.ref import (
 )
 from xiaozhi.services.audio.stream import GlobalStream
 from xiaozhi.services.listening_led import ListeningLed
+from xiaozhi.services.native_turn import NativeTurn, wait_quiet, output_quiet
 from xiaozhi.services.protocols.typing import AbortReason, DeviceState, ListeningMode
 from xiaozhi.services.audio.health import HEALTH
 from xiaozhi.utils.base import get_env
@@ -181,7 +182,11 @@ class __EventManager:
         self.next_step_loop = None
         self.session_future = None
         self.state_lock = threading.Lock()
-        self._native_listen_until = 0.0
+        self.native_block = False
+        self.native_turn = None
+        self._wake_attempt = 0
+        self._wake_pending = None
+        self._last_native = None
         self.listening_led = ListeningLed()
         self._exit_prompt_session = None
         # After a barge-in: where the keyword (roughly) ended and where
@@ -206,13 +211,26 @@ class __EventManager:
         step_data=None,
         new_session=False,
         ignored_steps=(),
+        native_turn=None,
+        wake_attempt=None,
     ):
         with self.state_lock:
             if self.current_step in ignored_steps:
                 return None
+            if wake_attempt is not None:
+                if wake_attempt != self._wake_pending:
+                    return None
+                # From this point a late native reply must interrupt the new session.
+                self._wake_pending = None
             if new_session:
                 self.session_id += 1
             session_id = self.session_id
+            if step == Step.on_interrupt:
+                self.native_block = True
+                self.native_turn = self._last_native = native_turn
+                self._wake_pending = None
+            elif new_session:
+                self.native_turn = None
             self.current_step = step
             future = self.next_step_future
             future_loop = self.next_step_loop
@@ -230,7 +248,7 @@ class __EventManager:
     def update_step(self, step: Step, step_data=None):
         if not get_env("CLI"):
             return
-        self._set_step(step, step_data)
+        self._set_step(step, step_data, ignored_steps=(Step.on_interrupt,))
 
     def _is_current_session(self, session_id):
         with self.state_lock:
@@ -276,38 +294,82 @@ class __EventManager:
             return ("interrupted", None)
         return result
 
-    def _begin_session(self, step, ignored_steps=(), **context):
+    def _begin_session(self, step, ignored_steps=(), *, wake_attempt=None, **context):
         if not get_env("CLI"):
             return
         session_id = self._set_step(
             step,
             new_session=True,
             ignored_steps=ignored_steps,
+            wake_attempt=wake_attempt,
         )
         if session_id is None:
             return
         self.start_session(session_id, step, **context)
 
-    def on_interrupt(self):
-        """用户打断（小爱同学）"""
-        self.on_native_speech()
-        self._begin_session(Step.on_interrupt)
+    def speaker_changed(self):
+        with self.state_lock:
+            self._wake_pending = None
+            self.native_turn = self._last_native = None
 
-    def on_native_speech(self):
-        # Native recognition runs on the speaker. Keep a silence deadline in
-        # case its final result is lost; partial results extend the window.
-        self._native_listen_until = time.monotonic() + APP_CONFIG['wakeup']['timeout']
+    def on_interrupt(self, dialog=None):
+        """Firmware owns the speaker until a new bridge wake."""
+        if not get_env('CLI'):
+            return
+        previous = self.native_turn
+        if previous and dialog and previous.dialog == dialog:
+            return
+        turn = NativeTurn(dialog, APP_CONFIG['wakeup']['timeout'], time.monotonic)
+        session_id = self._set_step(Step.on_interrupt, new_session=True, native_turn=turn)
+        self.start_session(session_id, Step.on_interrupt)
 
-    async def on_native_final(self, text):
-        session_id = self.session_id
-        try:
-            if text:
-                await self.wakeup(text, 'xiaoai')
-        finally:
-            # A handoff to 小智 or a new wake now owns the music volume.
-            with self.state_lock:
-                if self.session_id == session_id and self.current_step == Step.on_interrupt:
-                    self._native_listen_until = 0.0
+    def on_native_speech(self, dialog=None):
+        turn = self.native_turn
+        if turn and turn.matches(dialog):
+            if turn.final_at is not None:
+                turn.blocked = True
+            turn.partial = True
+            turn.listen_until = time.monotonic() + APP_CONFIG['wakeup']['timeout']
+
+    def on_native_media(self):
+        turn = self.native_turn
+        if turn:
+            turn.blocked = True
+            turn.media_seen = True
+        music = get_music()
+        if music and music.player.cast_paused and not music.loop.is_closed():
+            music.loop.call_soon_threadsafe(music.player.native_media_changed, music.player.recent_cast)
+
+    def on_native_reply(self, dialog):
+        turn = self._last_native
+        if not turn or not turn.matches(dialog):
+            return
+        # After handoff only trust the previous firmware dialog's exact id.
+        # Unrelated Speak messages may be the bridge's own Xiaomi synthesis.
+        if turn is not self.native_turn and not (dialog and dialog == turn.dialog):
+            return
+        turn.reply_at = time.monotonic()
+        if self._wake_pending is not None:
+            return  # the quiet waiter will observe the new sentence
+        if self.current_step not in (Step.idle, Step.on_interrupt):
+            turn.blocked = True
+            HEALTH.emit('native_late_reply')
+            owner = self._set_step(Step.on_interrupt, new_session=True, native_turn=turn)
+            self.start_session(owner, Step.on_interrupt)
+        elif self.current_step == Step.idle:
+            # Do not restart a paused song underneath a delayed answer.
+            music = get_music()
+            if music and not music.loop.is_closed():
+                music.loop.call_soon_threadsafe(music.player.cancel_native_resume)
+
+    async def on_native_final(self, text, dialog=None):
+        turn = self.native_turn
+        if turn:
+            if not turn.matches(dialog):
+                return
+            turn.final(text)
+        if text:
+            await self.wakeup(text, 'xiaoai')
 
     def on_wakeup(self):
         """用户唤醒（你好小智）"""
@@ -331,12 +393,12 @@ class __EventManager:
         self.keyword_at = position
         self.listen_from = None if position is None else max(0, position - tail)
         print(f"✋ 打断小七: {text}")
-        self._begin_session(Step.on_barge_in)
+        self._begin_session(Step.on_barge_in, ignored_steps=(Step.on_interrupt,))
 
     def on_exit_words(self, text):
         """用户说了退出词（拜拜、再见……）：不等超时，马上退出唤醒"""
         print(f"👋 退出词: {text}")
-        self._begin_session(Step.on_exit_words, ignored_steps=(Step.idle,))
+        self._begin_session(Step.on_exit_words, ignored_steps=(Step.idle, Step.on_interrupt))
 
     def on_tts_end(self, session_id):
         """TTS结束"""
@@ -373,12 +435,16 @@ class __EventManager:
     def request_end_after_reply(self):
         """The current request was for the music; end the conversation once it is answered."""
         with self.state_lock:
-            self.end_after_reply = True
+            if self.current_step != Step.on_interrupt:
+                self.end_after_reply = True
 
     def session_active(self):
         """Keep music quiet for the bridge conversation or native capture."""
+        if self._wake_pending is not None:
+            return True  # the volume watchdog must not undo a pause while waiting for silence
         if self.current_step == Step.on_interrupt:
-            return time.monotonic() < self._native_listen_until
+            turn = self.native_turn
+            return bool(turn and turn.final_at is None and time.monotonic() < turn.listen_until)
         # The state is already idle while the goodbye and its echo guard play.
         return self.current_step != Step.idle or self._exit_prompt_session == self.session_id
 
@@ -440,11 +506,25 @@ class __EventManager:
         # 先取消之前的 VAD 检测和音频输入输出流
         xiaozhi.set_device_state(DeviceState.IDLE)
         listen_from = keyword_at = None
-        if trigger_step in (Step.on_barge_in, Step.on_music_wake):
+        if trigger_step in (Step.on_barge_in, Step.on_music_wake, Step.on_interrupt):
             listen_from, self.listen_from = self.listen_from, None
             keyword_at, self.keyword_at = self.keyword_at, None
             # Whatever the server still sends for the interrupted reply is dropped.
             xiaozhi.ignore_tts_until_stt()
+        if trigger_step == Step.on_interrupt:
+            music = get_music()
+            turn = self.native_turn
+            if music and turn:
+                music.player.take_over(turn, lambda: self.native_turn is turn, get_xiaoai(),
+                                       lambda: self.native_block)
+            # Neither a stalled network abort nor audio cleanup should delay the other.
+            results = await asyncio.gather(xiaozhi.abort_tts_output(native=True),
+                                           xiaozhi.protocol.send_abort_speaking(AbortReason.ABORT),
+                                           return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    HEALTH.emit('native_abort_failed', reason=type(result).__name__)
+            return  # Native XiaoAI handles its own microphone and prompt.
         # TTS 正常结束时不要反向取消刚完成的任务。所有状态切换均在
         # XiaoZhi.loop 上执行，避免跨事件循环等待 Task。
         if trigger_step != Step.on_tts_end:
@@ -467,11 +547,8 @@ class __EventManager:
             await self._end_session(session_id, xiaozhi, speaker, reason="exit_after_answer",
                                     goodbye=False)
             return
-        # 小爱自己收音，不会走到下面的 VAD。调音仍在桥接主循环执行。
-        if trigger_step == Step.on_interrupt and self.session_active():
-            self._in_background(self._music("on_listen"))
         await xiaozhi.protocol.send_abort_speaking(AbortReason.ABORT)
-        if trigger_step == Step.on_interrupt:
+        if not self._is_current_session(session_id):
             return
 
         if music_keyword is not None:
@@ -562,6 +639,11 @@ class __EventManager:
         # 收音结束后切换到原生过渡灯。收到 STT 后由 TTS 或下一轮会话接手。
         self.listening_led.advance(session_id, 'thinking')
         try:
+            # Only a fresh captured bridge utterance can accept STT again.
+            with self.state_lock:
+                if self.session_id != session_id:
+                    return
+                self.native_block = False
             await xiaozhi.protocol.send_stop_listening()
             xiaozhi.set_device_state(DeviceState.IDLE)
 
@@ -667,34 +749,90 @@ class __EventManager:
             return await getattr(music, event)()
         except Exception as error:
             print(f"⚠️ 调整音乐音量失败: {error}")
+            return False
+
+    async def _speaker_quiet(self, player, current):
+        device = get_xiaoai()
+        if getattr(device, 'mode', None) != 'xiaoai':
+            return True
+        busy = get_speaker().status == 'playing'
+        if player and player.playing:
+            return not busy  # the private mixer only quiets home music
+        paused = bool(player and player.cast_paused)
+        turn = self.native_turn or self._last_native
+        now = time.monotonic()
+        seen, sound = device.output_times()
+        # A stalled stream after speech cannot prove that the speaker went quiet.
+        unfinished = sound is not None and (seen is None or seen - sound < 0.8)
+        if not (paused or busy or unfinished or (turn and turn.awaiting_reply(device, now))):
+            return True
+        if not paused and busy and not turn:
+            return False  # media still active, no confirmed pause
+        HEALTH.emit('bridge_wait_quiet', paused=paused)
+
+        def ready():
+            return not (turn and turn.awaiting_reply(device, time.monotonic()))
+
+        if not await wait_quiet(device, current, ready=ready):
+            return False
+        # A Speak packet may have arrived while the media status RPC was in flight.
+        try:
+            result = await get_speaker().run_shell('/usr/bin/mphelper mute_stat', timeout=700)
+        except Exception:
+            return False
+        return bool(result and result.exit_code == 0 and current() and ready()
+                    and result.stdout.strip() in (('2',) if paused else ('0', '2'))
+                    and (not paused or player.cast_paused)
+                    and output_quiet(device, 0, 0.8, time.monotonic()))
 
     async def wakeup(self, text, source, position=None):
-        if source == "kws":
-            # Music down before the wake prompt. Don't send confirmed active
-            # playback to ASR when the speaker failed to pause it.
+        owner = self.session_id
+        if source != 'kws':
+            if await self._wake_prompt(text, source) and self._is_current_session(owner):
+                self.on_wakeup()
+            return
+        self._wake_attempt += 1
+        attempt = self._wake_pending = self._wake_attempt
+
+        def current():
+            return self._wake_pending == attempt and self._is_current_session(owner)
+
+        try:
+            if self.native_turn:
+                self.native_turn.blocked = True
             player = guarded_player()
             try:
-                ready = await asyncio.wait_for(asyncio.shield(self._music("on_wake")), 1.5)
+                ready = await asyncio.wait_for(asyncio.shield(self._music('on_wake')), 1.5)
             except asyncio.TimeoutError:
-                # The shielded pause can still complete; the duck watchdog
-                # restores it if this wake didn't start a conversation.
-                ready = not (player and (player.playing or getattr(player, 'recent_cast', None)
-                                         or getattr(player.settings, 'pause_native_on_wake', False)))
-            if ready is False:
+                ready = False
+            if not current():
+                return
+            if ready is False or not await self._speaker_quiet(player, current):
                 HEALTH.emit('music_wake_blocked')
-                print('⚠️ 未能确认音乐已暂停，跳过本次收音，请重新唤醒')
+                if current() and player and hasattr(player, 'cancel_native_resume'):
+                    # Invalidate a shielded pause even if its acknowledgement is late.
+                    player.cancel_native_resume()
+                return
+            if not current():
                 return
             if player and (player.playing or getattr(player, 'cast_paused', False)):
                 greeting = APP_CONFIG['wakeup'].get('music_greeting', True)
                 HEALTH.emit('music_wake', greeting=greeting)
-                # Only replay from the KWS hit for a one-breath command without a prompt.
                 self.keyword_at = None if greeting else position
                 self.listen_from = max(0, position - 1600) if self.keyword_at is not None else None
-                self._begin_session(Step.on_music_wake, music_keyword=text if greeting else None)
+                self._begin_session(Step.on_music_wake, wake_attempt=attempt,
+                                    music_keyword=text if greeting else None)
                 return
-        owner = self.session_id
-        if await self._wake_prompt(text, source) and self._is_current_session(owner):
-            self.on_wakeup()
+            turn = self._last_native
+            reply = turn.reply_at if turn else None
+            if await self._wake_prompt(text, source) and current():
+                if turn and turn.reply_at != reply:
+                    HEALTH.emit('native_late_reply')
+                    return
+                self._begin_session(Step.on_wakeup, wake_attempt=attempt)
+        finally:
+            if self._wake_pending == attempt:
+                self._wake_pending = None
 
     async def _wake_prompt(self, text, source):
         before_wakeup = APP_CONFIG["wakeup"]["before_wakeup"]

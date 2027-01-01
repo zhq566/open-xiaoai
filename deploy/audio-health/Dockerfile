@@ -26,6 +26,9 @@ COPY --from=builder /src/examples/xiaozhi/target/release/libopen_xiaoai_server.s
 COPY examples/xiaozhi/xiaozhi/services/audio/health.py /app/xiaozhi/services/audio/health.py
 COPY examples/xiaozhi/xiaozhi/xiaoai.py /app/xiaozhi/xiaoai.py
 COPY examples/xiaozhi/xiaozhi/event.py /app/xiaozhi/event.py
+COPY examples/xiaozhi/xiaozhi/xiaozhi.py /app/xiaozhi/xiaozhi.py
+COPY examples/xiaozhi/xiaozhi/services/native_turn.py examples/xiaozhi/xiaozhi/services/native_tts.py /app/xiaozhi/services/
+COPY examples/xiaozhi/xiaozhi/services/music /app/xiaozhi/services/music
 COPY examples/xiaozhi/xiaozhi/services/audio/kws/__init__.py /app/xiaozhi/services/audio/kws/__init__.py
 COPY examples/xiaozhi/xiaozhi/services/audio/kws/sherpa.py /app/xiaozhi/services/audio/kws/sherpa.py
 ENV OPEN_XIAOAI_HEALTH_LOG=/app/logs/audio-health.jsonl

@@ -146,6 +146,7 @@ class MusicService:
             return invalid
         if not self.library.ready:
             return {"handled": False, "error": "曲库还在整理"}
+        turn = self.player._turn
         found = self.library.resolve(query)
         if found.kind == "all":  # Backend-specific normalization can also remove the query.
             return invalid
@@ -155,6 +156,8 @@ class MusicService:
             return {**NOT_HANDLED, "error": f"曲库里没有{query}"}
 
         async def play():
+            if turn != self.player._turn or self.player.voice_blocked:
+                return {**NOT_HANDLED, 'error': '播放请求已被打断'}
             try:
                 return await self.player.play_found(found)
             except MusicError as error:
@@ -178,6 +181,8 @@ class MusicService:
             return {"handled": False, "error": "没有可以继续的歌单，先点歌"}
 
         async def run():
+            if action not in ('stop', 'stop_speaker') and self.player.voice_blocked:
+                return {'handled': False, 'error': '小爱已接管，请重新唤醒小七'}
             try:
                 outcome = await actions[action]()
                 if action == 'stop_speaker':
@@ -261,7 +266,7 @@ class MusicService:
 
     async def announce(self, text):
         from xiaozhi.ref import get_kws, get_speaker
-        if not self.player.session_active():
+        if not self.player.session_active() or self.player.voice_blocked:
             return False
         kws = get_kws()
         kws.pause()
