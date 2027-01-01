@@ -256,6 +256,20 @@ class IntentTests(unittest.TestCase):
         self.check("换首周杰伦的歌", "play", query="周杰伦", music=True)
         self.check("呃，换成张惠妹的", "play", query="张惠妹", music=True)
 
+    def test_lyric_clues_are_not_titles_or_now_playing(self):
+        line = '纸风筝追着蓝色的月亮'
+        for text in (f'你好小七，歌词大概是：{line}。', f'有首歌是这么唱的，{line}',
+                     f'帮我找一首歌，歌词好像是{line}，叫什么歌？', f'{line}，这句出自哪首歌？',
+                     f'我记不得歌名了，有句歌词是{line}', f'播放歌词是{line}的那首歌',
+                     f'我忘了歌名，只记得{line}', f'{line}，这句是哪首歌的歌词？',
+                     f'那首歌是这样唱的，{line}'):
+            self.check(text, 'lyrics', query=line)
+        self.check('歌名我忘了', 'lyrics', query='')
+        self.check('从家庭曲库播放歌词是纸风筝飞上天的那首歌', 'lyrics', home_only=True)
+        for text in (line, '歌词是什么意思', '帮我写一句歌词', '歌词怎么写', '这首歌的歌词是什么'):
+            self.assertIsNone(parse(text), text)
+        self.check('现在放的是什么歌', 'now_playing')
+
     def test_not_music(self):
         for text in ["放假了吗", "播放新闻", "我想听相声", "放什么歌好呢", "听", "听一下", "关灯", "来了",
                      "今天天气怎么样", "换个灯光"]:

@@ -1282,6 +1282,52 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p.awaiting())
         self.assertFalse(self.scripts)
 
+    async def test_lyrics_use_original_clue_and_confirm_exact_home_track(self):
+        text = '你好小七，有首歌是这么唱的，纸风筝追着蓝色的月亮。'
+        rewrite = Mock(return_value=dict(keyword='晴空 林雪', title='晴空', artist='林雪'))
+        self.settings.rewrite_song = rewrite
+        player = self.enable_cast()
+        self.assertIn('歌词', self.service.simulate(text)['result'])
+        await player.command(text)
+        rewrite.assert_not_called()
+        result = await player.command(text, session='one')
+        rewrite.assert_called_once_with(text)
+        self.assertEqual(result['say'], '是否播放“林雪”的“晴空”？')
+        self.assertFalse(self.host.queries or self.host.casts or self.scripts)
+        await player.command('确认播放', session='one')
+        self.assertEqual(player.current.title, '晴空')
+        self.assertEqual(rewrite.call_count, 1)
+
+    async def test_lyric_search_never_sends_the_line_to_the_music_plugin(self):
+        text = '歌词好像是纸风筝追着蓝色的月亮，叫什么歌？'
+        rewrite = Mock(return_value=dict(keyword='女孩 另一个人', title='女孩', artist='另一个人'))
+        self.settings.rewrite_song = rewrite
+        player = self.enable_cast()
+        self.host.results['songs'][0]['id'] = 31
+        question = await player.command(text, session='A')
+        self.assertEqual(question['say'], '是否播放“另一个人”的“女孩”？')
+        self.assertEqual([q['keyword'] for q in self.host.queries], ['女孩 另一个人'])
+        await player.command('取消', session='A')
+        self.assertFalse(player.awaiting() or self.host.casts or self.scripts)
+
+    async def test_lyrics_require_opt_in_and_explicit_followup(self):
+        text = '歌词是纸风筝追着月亮'
+        player = self.enable_cast()
+        self.assertIn('结构化搜索改写', (await player.command(text, session='A'))['say'])
+        rewrite = Mock(return_value=None)
+        self.settings.rewrite_song = self.lib.rewrite_song = rewrite
+        for request in ('播放家庭曲库里的' + text, '歌词是月亮', '我记不得歌名了'):
+            await player.command(request, session='A')
+        self.assertTrue(player.awaiting())
+        await player.command('纸风筝追着月亮', session='A')
+        rewrite.assert_not_called()
+        result = await player.command(text, session='A')
+        self.assertTrue(result['followup'])
+        self.assertIn('歌词', result['say'])
+        rewrite.return_value = dict(keyword='纸风筝追着月亮 林雪', title='纸风筝追着月亮', artist='林雪')
+        self.assertTrue((await player.command(text, session='A'))['end'])
+        self.assertFalse(player.awaiting() or self.host.queries or self.host.casts or self.scripts)
+
     async def test_rewrite_artist_miss_needs_exact_identity_after_retry(self):
         from unittest.mock import Mock
         text = '播放王力哄的改变自己'

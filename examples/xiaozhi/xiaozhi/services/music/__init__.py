@@ -111,6 +111,8 @@ class MusicService:
         intent = parse(text, self.names)
         if not intent or intent.action == 'play':
             intent = voice_song(text, self.names, soundtracks=bool(self.settings.rewrite_song)) or intent
+        if intent and intent.action == 'lyrics':
+            return dict(result='识别到按歌词找歌。文字模拟不调用模型，也不搜索歌词。')
         if intent and intent.action == 'daily':
             message = ('将通过 Songloft 投放网易云每日推荐歌单，模拟不播放。' if self.library.speaker_cast
                        else '请先启用网易云实时检索和音箱投放。')

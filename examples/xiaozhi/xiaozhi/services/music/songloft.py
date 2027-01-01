@@ -435,7 +435,7 @@ class SongloftLibrary(MusicLibrary):
         with self._lock:
             self._pending.pop(keyword, None)
 
-    def _rewritten(self, query, utterance, found, current):
+    def _rewritten(self, query, utterance, found, current, *, lyrics=False):
         """A model may nominate one search, never a playback target or a version change."""
         from .catalogue_match import LIVE, version_info
         from .correction import compatible_artist
@@ -450,7 +450,11 @@ class SongloftLibrary(MusicLibrary):
         if (normalize(keyword) == normalize(query) or version_info(title)[1] != 'plain'
                 or LIVE.search(title) or normalize(keyword) != normalize(title + artist)):
             return found
-        if not compatible_artist(query, title, artist, self):
+        if lyrics:
+            # A line can contain 的 anywhere. Never search a model echo of the line.
+            if not normalize(artist) or normalize(title) == normalize(query):
+                return found
+        elif not compatible_artist(query, title, artist, self):
             return found
         checked = self.resolve(keyword)
         if not current():
@@ -470,6 +474,13 @@ class SongloftLibrary(MusicLibrary):
 
     def voice_lookup(self, intent, *, model=False, simulation=False, utterance='', current=lambda: True):
         """The simulator and voice player must use the same scope and retry rules."""
+        if intent.action == 'lyrics':
+            # No title lookup, spelling fallback or plugin request with the raw clue.
+            miss = Found('none')
+            if (not model or simulation or intent.home_only or not self.rewrite_song or not utterance
+                    or not self.ready or self.stale or len(intent.query) < 4):
+                return miss
+            return self._rewritten(intent.query, utterance, miss, current, lyrics=True)
         if intent.clipped:
             # Never send joined attempts online or guess a version from an incomplete title.
             found = self.resolve(intent.query, home_only=True)

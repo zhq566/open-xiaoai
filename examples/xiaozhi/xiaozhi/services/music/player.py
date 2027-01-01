@@ -517,6 +517,10 @@ class MusicPlayer:
             return dict(handled=True, say='', end=True)
         if trace is not None:
             trace.update(match_details(found), kind=found.kind, result='未播放')
+        if intent.action == 'lyrics' and found.kind in ('none', 'ambiguous'):
+            if previous:
+                return dict(handled=True, say='还是没认出这首歌，请换一句歌词再试。', end=True)
+            return self._ask(session, '', '还不能确定是哪首歌，请说“歌词是”，再加上更长的一句。')
         if found.kind == 'track':
             if intent.clipped or found.correction in ('prefix', 'near', 'model', 'rewrite') or previous:
                 return self._ask_track(session, found.corrected_query or query, found.tracks[0],
@@ -555,10 +559,22 @@ class MusicPlayer:
         if recovery and session and (not intent or intent.action == 'play'):
             intent = voice_song(text, names, soundtracks=bool(self.settings.rewrite_song)) or intent
         # A replacement request supersedes the old song even if lookup fails.
-        if self.cast_paused and intent and (intent.action in ('daily', 'next', 'prev', 'clarify_song')
+        if self.cast_paused and intent and (intent.action in ('daily', 'next', 'prev', 'clarify_song', 'lyrics')
                                             or (intent.action == 'play' and not intent.resume
                                                 and (intent.explicit or intent.music))):
             self.cancel_native_resume()
+        if intent and intent.action == 'lyrics':
+            if not (recovery and session):
+                return NOT_HANDLED
+            if intent.home_only or (pending and pending[4]):
+                return dict(handled=True, say='仅查家庭曲库时不能按歌词找歌，请说歌名或歌手。', end=True)
+            if not self.settings.rewrite_song:
+                return dict(handled=True, say='按歌词找歌需要先开启模型辅助纠错和结构化搜索改写。', end=True)
+            if not self.library.ready or self.library.stale:
+                return dict(handled=True, say='曲库暂时不可用，请稍后再试。', end=True)
+            if len(intent.query) < 4:
+                return self._ask(session, '', '请说“歌词是”，再加上你记得的一句。')
+            return await self._recover(intent, session, pending is not None, turn, trace, utterance=text)
         if intent and intent.action == 'daily':
             if trace is not None:
                 trace.update(query=intent.query, source='netease', kind='daily', result='每日推荐未投放')
@@ -613,8 +629,8 @@ class MusicPlayer:
                     if current.kind == 'track' and current.tracks == [track] and not self.library.stale:
                         return await self.play_found(current, trace, voice=bool(session))
                     return dict(handled=True, say='曲库有变化，请重新点歌。', end=True)
-                if track:
-                    # No chain of confirmations from ambient speech.
+                if track or not old:
+                    # No chain of confirmations or implicit lyric uploads from ambient speech.
                     return NOT_HANDLED
                 query = followup_query(answer, old, self.library, home_only=home_only)
                 if not query:

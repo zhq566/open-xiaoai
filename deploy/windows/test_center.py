@@ -262,6 +262,16 @@ class CenterTests(unittest.TestCase):
         changed = self.body | fields | dict(music_model_help=False, music_model_rewrite=True)
         self.assertFalse(options.save(options.Change(**changed))['music_model_rewrite'])
 
+    def test_lyric_rewrite_accepts_asr_punctuation_but_not_secrets(self):
+        from title_spelling import rewrite_payload
+        text = '歌词大概是：纸风筝追着蓝色的月亮。'
+        messages = rewrite_payload('test', text)['messages']
+        self.assertIn('模糊的歌词', messages[0]['content'])
+        self.assertEqual(json.loads(messages[1]['content']), {'点歌原话': text})
+        for unsafe in ('歌词是：我的密 码', '歌词是：https://example.invalid', '歌词是：验证码12345'):
+            with self.assertRaises(ValueError):
+                rewrite_payload('test', unsafe)
+
     def test_structured_rewrite_validates_single_bounded_result(self):
         import json
         from title_spelling import parse_rewrite

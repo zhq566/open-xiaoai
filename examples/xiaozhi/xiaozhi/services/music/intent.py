@@ -77,9 +77,22 @@ _NOT_MUSIC = re.compile(r"新闻|天气|广播|电台|故事|相声|评书|小�
 _MUSIC_WORDS = re.compile(r"歌|曲|音乐|专辑")
 
 
+# A clue is not a title. Require a music cue, never classify an arbitrary sentence
+# after wake-up as a lyric. Keep 的 inside the line, not as an artist separator.
+_LYRIC_CUE = re.compile(
+    r'(?:有一?句)?歌词(?:里|中)?(?:有一?句)?(?:大概|好像|大约|差不多)?(?:是|叫|唱的是|唱的)?'
+    r'|(?:有一?首歌|这首歌|那?首歌|歌里面?|副歌)(?:里|中)?(?:有一?句)?(?:大概|好像)?是?(?:这么|这样)唱的?'
+    r'|(?:有一?首歌|歌里面?|副歌)有一?句是?'
+)
+_FORGOT_TITLE = re.compile(r'我?(?:忘了歌名|(?:忘记|不记得|记不得|记不清)歌名了?|歌名我?(?:忘了|记不清了?|记不得了?|不记得了?))')
+_LYRIC_TAIL = re.compile(r'(?:这|那)?(?:首歌)?(?:叫(?:什么|啥)(?:歌|名字)?|是(?:什么|哪首|哪一首)歌|的那首歌)$')
+_LYRIC_QUESTION = re.compile(r'(.{4,64}?)(?:这一?句)?(?:是|出自)(?:什么|哪首|哪一首)歌(?:的歌词)?$')
+_LYRIC_PREFIX = re.compile(r'播放|放|播|来一?首|我?(?:想|要)听|找|搜|有一?首歌|这首歌|那?首歌|我?只记得|我?记得|知道')
+
+
 @dataclass
 class Intent:
-    """action: play, daily, stop, next, prev, resume, now_playing, mode or library.
+    """action: play, lyrics, daily, stop, next, prev, resume, now_playing, mode or library.
 
     library: mode is count ("曲库有多少首歌"), artists ("有哪些歌手"), has
     ("有没有周杰伦的歌") or artist_count ("陈奕迅有几首歌"); now_playing with
@@ -174,6 +187,33 @@ def _query(rest):
     return (_SINGER_TAIL.sub("", rest) if singer else rest), singer
 
 
+def _lyric_request(t):
+    # Leave lyric discussion, writing and questions about the current track to chat/controls.
+    if re.search('翻译|解释|意思|分析|续写|写歌|写一|写首|朗读|背诵|怎么写|歌词是什么|歌词是啥', t):
+        return None
+    home = bool(re.search(_HOME, t))
+    forgot = _FORGOT_TITLE.match(t)
+    cue = _LYRIC_CUE.search(t)
+    if cue and not t.endswith('歌的歌词'):
+        prefix = t[:cue.start()]
+        if prefix and not (forgot or _LYRIC_PREFIX.match(prefix) or _HOME_BEFORE.match(prefix)
+                           or _PLATFORM_BEFORE.match(prefix)):
+            return None
+        line = _LYRIC_TAIL.sub('', t[cue.end():])
+    elif forgot:
+        rest = t[forgot.end():]
+        clue = re.fullmatch(r'我?只记得(?:一?句)?(.*)', rest)
+        if rest and not clue:
+            return None
+        line = clue[1] if clue else ''
+    else:
+        question = _LYRIC_QUESTION.fullmatch(t)
+        if not question or re.search('现在|刚才|正在|放的|播的|唱的|这首|上一首|下一首', question[1]):
+            return None
+        line = question[1]
+    return Intent('lyrics', query=line, music=True, home_only=home)
+
+
 def parse(text, names=()):
     """The music request in `text`, or None. `names` are wake words to ignore."""
     t = clean(text, names)
@@ -184,6 +224,9 @@ def parse(text, names=()):
         return Intent("stop", explicit=True)
     if _STOP_BARE.fullmatch(t):
         return Intent("stop")
+    lyrics = _lyric_request(t)
+    if lyrics:
+        return lyrics
     if _DAILY.fullmatch(t):
         return Intent('daily', query='每日推荐', explicit=True, music=True)
     switch = _SWITCH.fullmatch(t)
