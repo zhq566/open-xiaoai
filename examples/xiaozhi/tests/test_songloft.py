@@ -795,7 +795,9 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('private', str(info))
             self.assertIn('家庭曲库', (await simulate('播放晴空')).json()['result'])
             self.assertIn('多个', (await simulate('播放星河')).json()['result'])
-            self.assertEqual((await simulate('播放帕沙女孩')).json()['method'], 'phonetic')
+            homophone = (await simulate('播放帕沙女孩')).json()
+            self.assertEqual(homophone['method'], 'phonetic')
+            self.assertIn('无需二次确认', homophone['result'])
             await simulate('播放深夜火车')
             model.assert_not_called()
         history.record.assert_not_called()
@@ -822,11 +824,15 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await player.command('播放林雪的远方', session='one'))['accepted'])
         self.assertEqual(self.host.queries[-1]['keyword'], '远方 林雪')
         self.assertEqual([c['id'] for c in self.host.casts], [801])
+        self.assertTrue((await player.command('播放远芳', session='one'))['accepted'])
+        self.assertEqual([c['id'] for c in self.host.casts], [801, 801])
+        # The synced list has only one singer. Live results may still be ambiguous.
+        self.host.results['songs'].append(dict(live, id=803, artist='云山'))
         self.assertTrue((await player.command('播放远芳', session='one'))['followup'])
         live['id'] = 802
         self.assertIn('变化', (await player.command('确认播放', session='one'))['say'])
         self.assertFalse(player.queue or self.scripts)
-        self.assertEqual(len(self.host.casts), 1)
+        self.assertEqual(len(self.host.casts), 2)
 
     async def test_panel_cast_is_local_single_use_and_revalidated(self):
         self.enable_cast()
@@ -863,10 +869,11 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bare_play_confirms_the_candidate_instead_of_shuffling(self):
         p = self.enable_cast()
-        await p.command('播放帕沙女孩', session='one')
+        self.host.results['songs'][1]['title'] = '帕莎女孩 (Live)'
+        await p.command('播放好烦的帕沙女孩', session='one')
         await p.command('播放', session='other')
         self.assertFalse(p.queue or self.scripts or self.host.casts)
-        await p.command('播放帕沙女孩', session='one')
+        await p.command('播放好烦的帕沙女孩', session='one')
         reply = await p.command('播放。', session='one')
         self.assertTrue(reply['accepted'])
         self.assertEqual([c['id'] for c in self.host.casts], [701])
@@ -924,17 +931,56 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(p.playing)
         self.assertFalse(self.host.casts)
 
+    async def test_unique_full_homophone_casts_once_without_confirmation(self):
+        p = self.enable_cast()
+        for phrase in ('播放怕莎女孩。', '播放郝凡的帕沙女孩', '播放帕沙女孩'):
+            with self.subTest(phrase=phrase):
+                reply = await p.command(phrase, session='one')
+                self.assertTrue(reply['accepted'])
+                self.assertEqual(reply['say'], '为你播放“好烦”的“帕莎女孩”。')
+                self.assertFalse(p.awaiting())
+        self.assertEqual([c['id'] for c in self.host.casts], [701] * 3)
+        self.assertEqual(len(self.host.queries), 3)
+
+    async def test_synced_homophone_preserves_spoken_artist_and_rechecks_live_id(self):
+        self.host.songs[2] = song(3, '帕莎女孩', '好烦', NETEASE)
+        p = self.enable_cast()
+        self.assertEqual(self.lib.find('怕莎女孩').source, 'netease')
+        self.host.results['songs'].append(dict(id=702, title='帕莎女孩', artist='别人'))
+        self.assertTrue((await p.command('播放怕莎女孩', session='one'))['followup'])
+        self.assertFalse(self.host.casts)
+        p.reset_turn()
+        reply = await p.command('播放郝凡的帕沙女孩', session='two')
+        self.assertTrue(reply['accepted'])
+        self.assertEqual([c['id'] for c in self.host.casts], [701])
+        self.assertEqual([q['keyword'] for q in self.host.queries], ['帕莎女孩 好烦'] * 2)
+
+    async def test_homophone_does_not_guess_artist_recording_or_syllable_breaks(self):
+        p = self.enable_cast()
+        row = self.host.results['songs'][1]
+        for other in (dict(row, id=702), dict(id=703, title='帕莎女孩', artist='别人')):
+            self.host.results['songs'] = [row, other]
+            reply = await p.command('播放怕莎女孩', session='one')
+            self.assertIn('多个', reply['say'])
+            p.reset_turn()
+        # Both keys concatenate to 'xian', but the spoken syllables differ.
+        self.host.results['songs'] = [dict(id=704, title='先', artist='别人')]
+        self.assertTrue((await p.command('播放西安', session='one'))['followup'])
+        self.assertFalse(self.host.casts)
+
     async def test_cast_confirmation_rechecks_id_and_session(self):
         p = self.enable_cast()
-        question = await p.command('播放帕沙女孩', session='one')
+        self.host.results['songs'][1]['title'] = '帕莎女孩 (Live)'
+        phrase = '播放好烦的帕沙女孩'
+        question = await p.command(phrase, session='one')
         self.assertTrue(question['followup'])
-        self.assertEqual(question['say'], '是否播放“好烦”的“帕莎女孩”？')
+        self.assertEqual(question['say'], '是否播放“好烦”的“帕莎女孩 (Live)”？')
         await p.command('确认播放', session='two')
-        await p.command('播放帕沙女孩', session='one')
+        await p.command(phrase, session='one')
         self.host.results['songs'][1]['id'] = 702
         self.assertIn('变化', (await p.command('确认播放', session='one'))['say'])
         self.assertFalse(self.host.casts)
-        await p.command('播放帕沙女孩', session='one')
+        await p.command(phrase, session='one')
         self.assertTrue((await p.command('确认。', session='one'))['accepted'])
         self.assertEqual(self.host.casts[0]['id'], 702)
 

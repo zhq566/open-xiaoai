@@ -576,7 +576,30 @@ class SongloftLibrary(MusicLibrary):
 
         return self._live_lookup(query, found, shuffle)
 
-    def for_cast(self, found):
+    @staticmethod
+    def needs_cast_confirmation(intent, found, previous=False):
+        if (previous or intent.action != 'play' or intent.clipped
+                or found.correction not in ('', 'dictionary')):
+            return True
+        if found.method == 'exact':
+            return False
+        if (found.method != 'phonetic' or found.candidates != 1 or len(found.tracks) != 1
+                or not intent.explicit or found.reason or found.correction):
+            return True
+        # The search index joins syllables (e.g. 西安 and 先). Playback requires
+        # matching boundaries, the full title and any spoken artist, not an alias.
+        from .catalogue_match import keys
+        from .correction import syllables
+        track = found.tracks[0]
+        if version_info(track.title)[1] != 'plain':
+            return True
+        query = normalize(intent.query)
+        if not re.fullmatch('[一-鿿]+', query):
+            return True
+        labels = keys(normalize(track.title), {normalize(name) for name in track.artists})
+        return not any(syllables(query) == syllables(label) for label in labels)
+
+    def for_cast(self, found, *, voice_query=''):
         """Only explicit cast requests can resolve a synced label to a fresh plugin ID."""
         if not (self.speaker_cast and found.kind == 'metadata' and found.source == 'netease'
                 and found.method != 'artist' and len(found.tracks) == 1):
@@ -584,11 +607,12 @@ class SongloftLibrary(MusicLibrary):
         track = found.tracks[0]
         if not normalize(track.artist):
             return Found('unavailable', notice='同步歌曲缺少歌手，无法核对投放曲目。')
-        result = self._live_lookup(f'{track.title} {track.artist}', found, random.shuffle, synced=track)
+        result = self._live_lookup(f'{track.title} {track.artist}', found, random.shuffle,
+                                   synced=track, voice_query=voice_query)
         result.correction, result.corrected_query = found.correction, found.corrected_query
         return result
 
-    def _live_lookup(self, query, found, shuffle, synced=None):
+    def _live_lookup(self, query, found, shuffle, synced=None, voice_query=''):
         def finish(result, outcome=None, returned=None):
             result.stages = found.stages + [_stage(result, LIVE_SOURCE, outcome, returned)]
             return _trace(result)
@@ -628,6 +652,12 @@ class SongloftLibrary(MusicLibrary):
                                     notice='已在同步歌单找到歌曲，但实时搜索未匹配到相同歌手和版本，未投放。'),
                               returned=len(index.tracks))
             match = index.select(matches, found.method, found.score)
+            if voice_query and found.method == 'phonetic' and match.kind == 'track':
+                # Filtering by the synced artist/album can hide other recordings
+                # matching what was actually spoken. Reuse this same live response.
+                spoken = index.lookup(_key(voice_query), shuffle)
+                if spoken.method != 'phonetic' or spoken.tracks != match.tracks or spoken.candidates != 1:
+                    match.reason = 'phonetic_conflict'
         result = _metadata(match, LIVE_SOURCE, self.speaker_cast)
         return finish(result, returned=len(index.tracks))
 

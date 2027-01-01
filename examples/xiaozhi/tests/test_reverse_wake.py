@@ -37,6 +37,7 @@ class ReverseWakeTests(unittest.IsolatedAsyncioTestCase):
                           ('get_env', '1'), ('get_xiaoai', self.device)]:
             stack.enter_context(patch('xiaozhi.event.' + name, return_value=obj))
         stack.enter_context(patch('xiaozhi.services.music.player.get_xiaoai', return_value=self.device))
+        stack.enter_context(patch('xiaozhi.services.music.player.get_speaker', return_value=self.speaker))
         self.event.start_session = Mock()
         self.event._wake_prompt = AsyncMock(return_value=True)
 
@@ -82,7 +83,45 @@ class ReverseWakeTests(unittest.IsolatedAsyncioTestCase):
         self.event._wake_prompt.assert_awaited_once()
         self.assertEqual(self.now, 100)
 
-    async def test_unknown_status_cannot_start_prompt(self):
+    async def test_unknown_status_with_idle_monitor_and_quiet_reference_can_greet(self):
+        self.state, self.speaker.status, self.sound = 'unknown', 'idle', None
+        self.device.reference_since = 95
+        await self.wake()
+        self.event._wake_prompt.assert_awaited_once()
+        self.event.start_session.assert_called_once()
+        self.assertEqual(self.event.current_step, Step.on_wakeup)
+        self.assertFalse(self.player.cast_paused)
+        self.event.current_step = Step.idle
+        await self.service.on_session_end()
+        self.assertEqual(self.calls, ['mute_stat'])
+        self.assertEqual(self.now, 100)
+
+    async def test_unknown_status_cannot_bypass_playing_monitor_or_missing_reference(self):
+        self.state, self.sound = 'unknown', None
+        for status, live in [('playing', True), ('idle', False)]:
+            self.speaker.status, self.live = status, live
+            await self.wake()
+        self.event._wake_prompt.assert_not_awaited()
+        self.event.start_session.assert_not_called()
+
+    async def test_unknown_status_cannot_override_recent_cast(self):
+        from xiaozhi.services.music.cast_playback import CastPlayback
+        self.state, self.speaker.status, self.sound = 'unknown', 'idle', None
+        self.player._cast_playback = CastPlayback(self.shell, expires=self.player.clock() + 60)
+        await self.wake()
+        self.event._wake_prompt.assert_not_awaited()
+        self.event.start_session.assert_not_called()
+
+    async def test_unknown_status_does_not_override_pending_native_reply(self):
+        self.state, self.speaker.status, self.sound = 'unknown', 'idle', None
+        turn = NativeTurn('native', 6, lambda: self.now)
+        self.event._set_step(Step.on_interrupt, new_session=True, native_turn=turn)
+        turn.final('现在几点')
+        await self.wake()
+        self.event._wake_prompt.assert_not_awaited()
+        self.event.start_session.assert_not_called()
+
+    async def test_unknown_status_with_recent_sound_cannot_start_prompt(self):
         self.state = 'unknown'
         self.speaker.status = 'idle'
         await self.wake()

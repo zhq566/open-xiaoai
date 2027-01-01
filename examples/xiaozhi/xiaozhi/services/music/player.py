@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import requests
 
 from xiaozhi.services.audio.health import HEALTH
-from xiaozhi.ref import get_xiaoai
+from xiaozhi.ref import get_speaker, get_xiaoai
 from xiaozhi.services.native_turn import wait_quiet, output_quiet
 from xiaozhi.services.music.cast_playback import CastPlayback
 from xiaozhi.services.music.intent import Intent, clean, parse, voice_song
@@ -118,7 +118,7 @@ while [ $i -lt 10 ]; do
 done
 exit 1'''
 THAW = OWN_PLAYER + '''grep -q '^State:.*T' /proc/$p/status || exit 1
-[ "$(/usr/bin/mphelper mute_stat)" = 0 ] || exit 1
+[ "$(mphelper mute_stat)" = 0 ] || exit 1
 amixer -q cset name=xqmusicvol {volume} && kill -CONT "$p"'''
 
 # Where the speaker reaches the bridge (the address its client connected to).
@@ -508,7 +508,7 @@ class MusicPlayer:
             def lookup():
                 found = self.library.voice_lookup(intent, model=bool(session), utterance=utterance,
                                                   current=lambda: turn == self._turn)
-                return self.library.for_cast(found) if session and turn == self._turn else found
+                return self.library.for_cast(found, voice_query=query) if session and turn == self._turn else found
 
             found = await asyncio.wait_for(asyncio.to_thread(lookup), 10)
         except asyncio.TimeoutError:
@@ -531,7 +531,7 @@ class MusicPlayer:
             track = found.tracks[0]
             if not track.speaker_track:
                 return await self._cast(track, turn, started)
-            if previous or found.correction in ('near', 'model', 'rewrite') or found.method != 'exact':
+            if self.library.needs_cast_confirmation(intent, found, previous):
                 return self._ask_track(session, found.corrected_query or query, track)
             return await self._cast(track, turn, started)
         if found.kind == 'artist' and found.correction:
@@ -1140,6 +1140,14 @@ class MusicPlayer:
 
     # ---- ducking --------------------------------------------------------
 
+    @staticmethod
+    def _idle_by_reference():
+        """A failed optional probe is not evidence that an idle speaker is busy."""
+        device = get_xiaoai()
+        return (getattr(device, 'mode', None) == 'xiaoai'
+                and getattr(get_speaker(), 'status', None) in ('idle', 'paused')
+                and output_quiet(device, 0, 0.8, time.monotonic()))
+
     async def duck(self, *, hold=True):
         """Request quiet playback even if a song starts after listening begins."""
         if hold:
@@ -1174,7 +1182,9 @@ class MusicPlayer:
                     def current():
                         return (revision == self._wake_revision and cast.connected and self.ducked
                                 and self._cast_playback is cast)
-                    paused = await cast.pause_for_wake(current)
+                    paused = await cast.pause_for_wake(
+                        current, idle_if_unknown=self._idle_by_reference if not cast.expires else None
+                    )
                     if not current():
                         cast.paused_here = False
                         return False

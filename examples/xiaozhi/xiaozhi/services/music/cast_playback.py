@@ -25,15 +25,26 @@ class CastPlayback:
             return None
         try:
             result = await self.run_shell('/usr/bin/mphelper ' + action, 700)
+            if self.connected and result.exit_code == 127:
+                # Match the firmware monitor on devices with mphelper elsewhere on PATH.
+                result = await self.run_shell('mphelper ' + action, 700)
             if self.connected and result.exit_code == 0:
                 return result.stdout.strip()
-        except Exception:
-            pass
+            if action == 'mute_stat' and self.connected:
+                HEALTH.emit('music_status_error', exit_code=result.exit_code)
+        except Exception as error:
+            if action == 'mute_stat':
+                HEALTH.emit('music_status_error', reason=type(error).__name__)
         return None
 
     async def state(self):
         value = await self._command('mute_stat')
-        return {'0': 'idle', '1': 'playing', '2': 'paused'}.get(value, 'unknown')
+        state = {'0': 'idle', '1': 'playing', '2': 'paused'}.get(value, 'unknown')
+        if state == 'unknown' and value is not None:
+            # Do not log arbitrary firmware output or song metadata.
+            code = value if len(value) <= 3 and value.lstrip('-').isdigit() else None
+            HEALTH.emit('music_status_unrecognized', code=code, length=len(value))
+        return state
 
     async def finished(self, clock, lock, current):
         """A receipt/timer alone is not an end event. Require observed playback
@@ -77,7 +88,7 @@ class CastPlayback:
                 return state
         return state
 
-    async def pause_for_wake(self, still_current=lambda: True):
+    async def pause_for_wake(self, still_current=lambda: True, *, idle_if_unknown=None):
         """True: paused here; None: already quiet; False: unsafe or unknown."""
         if self.paused_here:
             return True
@@ -86,7 +97,14 @@ class CastPlayback:
             if state == 'idle':
                 self.expires = 0
             HEALTH.emit('music_cast_pause_skipped', reason=state)
-            return False if state == 'unknown' else None
+            if state != 'unknown':
+                return None
+            # Only the initial, unowned probe may use independent idle evidence.
+            # Never turn a failed pause or a failed restore check into success.
+            if idle_if_unknown and still_current() and idle_if_unknown():
+                HEALTH.emit('music_wake_idle_reference')
+                return None
+            return False
         if not still_current():
             return False
         reply = await self._command('pause')

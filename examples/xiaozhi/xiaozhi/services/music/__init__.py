@@ -134,7 +134,10 @@ class MusicService:
             if found.source == 'netease':
                 reason = '命中同步歌单，实际投放前还需核对实时单曲。'
             elif found.tracks[0].speaker_track:
-                reason = '实时单曲可申请投放，尚未检查设备和播放权限。'
+                if self.library.needs_cast_confirmation(intent, found):
+                    reason = '实时单曲需要语音确认后才会投放。'
+                else:
+                    reason = '实时单曲无需二次确认，尚未检查设备和播放权限。'
             else:
                 reason = '缺少可投放的单曲标识。'
         else:

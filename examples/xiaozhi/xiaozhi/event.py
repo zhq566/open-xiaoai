@@ -776,14 +776,16 @@ class __EventManager:
         if not await wait_quiet(device, current, ready=ready):
             return False
         # A Speak packet may have arrived while the media status RPC was in flight.
-        try:
-            result = await get_speaker().run_shell('/usr/bin/mphelper mute_stat', timeout=700)
-        except Exception:
+        from xiaozhi.services.music.cast_playback import CastPlayback
+        state = await CastPlayback(get_speaker().run_shell, expires=0).state()
+        if not current() or not ready() or not output_quiet(device, 0, 0.8, time.monotonic()):
             return False
-        return bool(result and result.exit_code == 0 and current() and ready()
-                    and result.stdout.strip() in (('2',) if paused else ('0', '2'))
-                    and (not paused or player.cast_paused)
-                    and output_quiet(device, 0, 0.8, time.monotonic()))
+        if paused:
+            return state == 'paused' and player.cast_paused
+        if state == 'unknown':
+            return (not busy and get_speaker().status in ('idle', 'paused')
+                    and not (player and player.recent_cast))
+        return state in ('idle', 'paused')
 
     async def wakeup(self, text, source, position=None):
         owner = self.session_id
