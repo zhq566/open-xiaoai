@@ -415,10 +415,20 @@ class MusicPlayer:
             async with self._lock:
                 if turn != self._turn:
                     return result('')
-                if self.playing:
+                if self.playing and not daily:
                     return result('家庭曲库正在播放，请先停止播放再投放。')
                 if self.library.stale or self.clock() - started > 6:
                     return result('检索已过期，请重新点歌。')
+                if daily and self.playing:
+                    try:
+                        await self._stop_home_locked()
+                    except MusicError as error:
+                        HEALTH.emit('music_error', error=str(error))
+                        return result(str(error))
+                    if turn != self._turn:
+                        return result('')
+                    if self.library.stale or self.clock() - started > 6:
+                        return result('检索已过期，请重新点歌。')
                 announcement = self._announcement(track, daily)
                 announced = False
                 if not panel and self.announce:
@@ -628,8 +638,6 @@ class MusicPlayer:
                 trace.update(query=intent.query, source='netease', kind='daily', result='每日推荐未投放')
             if not (recovery and session and self.library.speaker_cast):
                 return dict(handled=True, say='每日推荐需要本地语音模式并开启网易云音箱投放。', end=True)
-            if self.playing:
-                return dict(handled=True, say='家庭曲库正在播放，请先停止播放再投放。', end=True)
             return await self._daily(turn)
         if intent and intent.action == 'confirm_title':
             if pending:
@@ -1027,21 +1035,25 @@ class MusicPlayer:
                     raise MusicError('投放停止未确认，请检查音箱。')
                 self._cast_playback = None
                 return outcome
-            try:
-                result = await self.run_shell(STOP, 5000)
-            except Exception as error:
-                raise MusicError('家庭播放停止未确认。') from error
-            if result.exit_code != 0:
-                raise MusicError('家庭播放停止未确认。')
-            self._token += 1
-            self.stream_ticket = None
-            if self.playing:
-                self.position = self.elapsed()
-            self.playing = False
-            self.pid = None
-            HEALTH.emit("music_stop", position=round(self.position, 1))
-            print("⏹️ 家庭音乐已停止")
+            await self._stop_home_locked()
             return 'home_stopped'
+
+    async def _stop_home_locked(self):
+        """Stop home playback without invalidating the voice turn requesting a handoff."""
+        try:
+            result = await self.run_shell(STOP, 5000)
+        except Exception as error:
+            raise MusicError('家庭播放停止未确认。') from error
+        if result.exit_code != 0:
+            raise MusicError('家庭播放停止未确认。')
+        self._token += 1
+        self.stream_ticket = None
+        if self.playing:
+            self.position = self.elapsed()
+        self.playing = False
+        self.pid = None
+        HEALTH.emit("music_stop", position=round(self.position, 1))
+        print("⏹️ 家庭音乐已停止")
 
     async def set_mode(self, mode, shuffle=random.shuffle):
         """repeat_one keeps the song; sequence and shuffle reorder what is still to come."""

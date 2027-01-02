@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 
 from xiaozhi.services.music import MusicService, start_music
-from xiaozhi.services.music.player import MusicSettings
+from xiaozhi.services.music.player import MusicSettings, STOP
 from xiaozhi.services.music.server import MusicHTTPServer
 from xiaozhi.services.music.songloft import NETEASE, SongloftLibrary
 
@@ -640,6 +640,56 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         for phrase in ('播放林雪的每日推荐', '播放一首今日推荐', '播放每日推荐这首歌'):
             self.assertEqual(parse(phrase).action, 'play')
         self.assertIsNone(parse('今天有什么推荐'))
+
+    async def test_daily_stops_home_before_announcement_and_cast(self):
+        p = self.enable_cast()
+        await p.command('播放晴空', session='A')
+        self.assertTrue(p.playing and p.stream_ticket)
+        home = p.current
+        self.scripts.clear()
+        events = []
+
+        async def announce(text):
+            events.append((list(self.scripts), p.playing, len(self.host.daily_casts)))
+            return True
+
+        p.session_active = lambda: True
+        p.announce = announce
+        reply = await p.command('播放每日推荐', session='A')
+        self.assertEqual(events, [([STOP], False, 0)])
+        self.assertTrue(reply['accepted'])
+        self.assertEqual(reply['say'], '')
+        self.assertEqual(self.host.daily_casts, [{'source': 'netease', 'songId': 17}])
+        self.assertFalse(p.playing or p.pid or p.stream_ticket)
+        self.assertIs(p.current, home)
+
+    async def test_daily_preflight_failure_keeps_home_playing(self):
+        p = self.enable_cast()
+        await p.command('播放晴空', session='A')
+        self.scripts.clear()
+        with patch.dict(self.host.daily['netease'], songs=[]):
+            self.assertIn('还没准备好', (await p.command('播放日推', session='A'))['say'])
+        self.host.devices *= 2
+        self.assertIn('不唯一', (await p.command('播放今日推荐', session='A'))['say'])
+        self.assertTrue(p.playing and p.stream_ticket)
+        self.assertFalse(self.scripts or self.host.daily_casts)
+
+    async def test_daily_requires_confirmed_stop_and_current_turn(self):
+        p = self.enable_cast()
+        await p.command('播放晴空', session='A')
+        await asyncio.sleep(0)  # Let the home watcher enter its wait before replacing the shell.
+        p.session_active = lambda: True
+        p.announce = AsyncMock(return_value=True)
+        p.run_shell = AsyncMock(return_value=SimpleNamespace(exit_code=1))
+        reply = await p.command('播放每日推荐', session='A')
+        self.assertIn('停止未确认', reply['say'])
+        self.assertTrue(p.playing and p.stream_ticket)
+
+        p.run_shell = AsyncMock(side_effect=lambda *_: p.reset_turn() or SimpleNamespace(exit_code=0))
+        reply = await p.command('播放每日推荐', session='A')
+        self.assertEqual(reply['say'], '')
+        self.assertFalse(p.playing or self.host.daily_casts)
+        p.announce.assert_not_awaited()
 
     async def test_daily_requires_voice_permission_fresh_list_and_one_speaker(self):
         p = self.enable_cast()
