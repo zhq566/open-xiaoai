@@ -804,6 +804,72 @@ class SongloftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(player.pending, pending)
         self.assertFalse(self.host.casts or self.scripts or player.queue)
 
+    async def test_voice_version_number_uses_announced_identity_not_fresh_position(self):
+        p = self.enable_cast()
+        title = '葡萄成熟时'
+        songs = [dict(id=800+i, artist='陈奕迅', title=title, album='专辑' + n)
+                 for i, n in enumerate('甲乙丙丁戊己')]
+        self.host.results['songs'] = songs
+        query = '陈奕迅的' + title
+        reply = await p.command('播放' + query + '。', session='one')
+        self.assertTrue(reply['followup'])
+        self.assertEqual(reply['say'].count(title), 1)
+        for label in ('第一个《专辑甲》', '第二个《专辑乙》', '第三个《专辑丙》'):
+            self.assertIn(label, reply['say'])
+        self.assertNotIn('专辑丁', reply['say'])
+        self.assertFalse(self.host.casts)
+        songs.reverse()
+        trace = {}
+        reply = await p.command('播放第一个版本。', session='one', trace=trace)
+        self.assertTrue(reply['accepted'])
+        self.assertEqual(trace['query'], query)
+        self.assertEqual([c['id'] for c in self.host.casts], [800])
+        self.assertEqual([q['keyword'] for q in self.host.queries], [query, query])
+        self.assertFalse(p.awaiting())
+
+    async def test_version_number_rejects_expired_missing_or_changed_choices(self):
+        p = self.enable_cast()
+        row = dict(id=801, title='远方', artist='林雪')
+        self.host.results['songs'] = [row, dict(row, id=802)]
+        p.clock = lambda: 1
+        reply = await p.command('播放远方', session='one')
+        self.assertEqual(reply['say'].count('林雪的远方'), 1)
+        self.assertIn('没有专辑信息', reply['say'])
+        self.assertIn('第一个或第二个', reply['say'])
+        p.clock = lambda: 22
+        self.assertIn('重新点歌', (await p.command('播放第一个版本', session='one'))['say'])
+        await p.command('播放远方', session='one')
+        await p.command('播放第一个版本', session='two')
+        await p.command('播放远方', session='one')
+        await p.command('取消', session='one')
+        await p.command('播放第一个版本', session='one')
+        self.assertEqual(len(self.host.queries), 3)
+        await p.command('播放远方', session='one')
+        self.assertTrue((await p.command('选第三个', session='one'))['followup'])
+        row['id'] = 803
+        self.assertIn('变化', (await p.command('第1个', session='one'))['say'])
+        self.assertFalse(self.host.casts or self.scripts or p.queue)
+        for song_row in self.host.results['songs']:
+            song_row['album'] = '同一专辑'
+        prompt = await p.command('播放远方', session='one')
+        self.assertIn('专辑信息相同', prompt['say'])
+        self.assertTrue((await p.command('第二个', session='one'))['accepted'])
+        self.assertEqual([c['id'] for c in self.host.casts], [802])
+
+    async def test_home_numbered_version_stays_home_and_rechecks_snapshot(self):
+        p = self.enable_cast()
+        reply = await p.command('播放家庭曲库里的星河', session='one')
+        self.assertIn('林雪', reply['say'])
+        self.assertIn('云山', reply['say'])
+        self.host.songs[-1]['artist'] = '别人'
+        self.lib.scan()
+        self.assertIn('变化', (await p.command('播放第二个', session='one'))['say'])
+        self.assertFalse(self.scripts)
+        await p.command('播放家庭曲库里的星河', session='one')
+        await p.command('就放第一个吧。', session='one')
+        self.assertEqual(p.current.id, '6')
+        self.assertFalse(self.host.queries or self.host.casts)
+
     async def test_synced_voice_cast_requires_fresh_matching_plugin_record(self):
         player = self.enable_cast()
         live = dict(id=801, title='远方', artist='林雪')

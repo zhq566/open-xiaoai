@@ -18,6 +18,7 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import requests
 
@@ -25,7 +26,8 @@ from xiaozhi.services.audio.health import HEALTH
 from xiaozhi.ref import get_speaker, get_xiaoai
 from xiaozhi.services.native_turn import wait_quiet, output_quiet
 from xiaozhi.services.music.cast_playback import CastPlayback
-from xiaozhi.services.music.intent import Intent, clean, parse, voice_song
+from xiaozhi.services.music.intent import Intent, clean, parse, version_number, voice_song
+from xiaozhi.services.music.library import Found, Track
 
 SPEAKER_DIR = "/tmp/xq-music"
 # The softvol spans 51 dB in 255 steps.
@@ -225,6 +227,15 @@ def match_details(found):
                 artist=found.artist, title=found.title, source=found.source)
 
 
+class Followup(NamedTuple):
+    expires: float
+    session: str
+    query: str
+    track: Track | Intent | None
+    home_only: bool
+    choices: tuple[Track, ...]
+
+
 class MusicPlayer:
     def __init__(self, library, run_shell, settings, session_active=lambda: False, clock=time.monotonic):
         self.library = library
@@ -284,6 +295,7 @@ class MusicPlayer:
 
     def speaker_changed(self):
         # A new connection may lead to another device. Never resume across it.
+        self.reset_turn()
         self._speaker_generation += 1
         self._native_owner = None
         if self._cast_playback:
@@ -347,10 +359,10 @@ class MusicPlayer:
         self._turn += 1
 
     def awaiting(self):
-        return bool(self.pending and self.clock() < self.pending[0])
+        return bool(self.pending and self.clock() < self.pending.expires)
 
-    def _ask(self, session, query, message, track=None, *, home_only=False):
-        self.pending = (self.clock() + 20, session, query, track, home_only)
+    def _ask(self, session, query, message, track=None, *, home_only=False, choices=()):
+        self.pending = Followup(self.clock() + 20, session, query, track, home_only, choices)
         HEALTH.emit('music_followup', confirm=track is not None)
         return dict(handled=True, say=message, end=False, followup=True, playable=False)
 
@@ -477,7 +489,7 @@ class MusicPlayer:
         except (requests.RequestException, PermissionError, ValueError):
             HEALTH.emit('music_cast_autoplay_failed')
 
-    async def confirm_cast(self, query, track, *, panel=False):
+    async def confirm_cast(self, query, track, *, panel=False, selected=False):
         if panel:
             self.reset_turn()  # an explicit selection cancels any pending automatic resume
         started, turn = self.clock(), self._turn
@@ -491,13 +503,42 @@ class MusicPlayer:
         current = await asyncio.to_thread(self.library.for_cast, current)
         if current.kind == 'unavailable':
             return {**self.notice(current), 'end': True}
-        if (current.kind != 'metadata' or current.source != 'netease_live' or current.method == 'artist'
-                or len(current.tracks) != 1 or turn != self._turn):
+        if (current.source != 'netease_live' or current.method == 'artist' or turn != self._turn
+                or not self.library.speaker_cast):
             return changed
-        candidate = current.tracks[0]
+        candidates = current.tracks if current.kind == 'metadata' else []
+        if selected and current.kind == 'ambiguous':
+            # Live result positions can change. Only an explicit ordinal authorizes
+            # picking one out of a still-ambiguous response, never a generic yes.
+            candidates = [t for t in current.choices if t.speaker_track == track.speaker_track]
+        if len(candidates) != 1:
+            return changed
+        candidate = candidates[0]
         if track.source == 'netease_live' and candidate.speaker_track != track.speaker_track:
             return changed
         return await self._cast(candidate, turn, started, panel=panel)
+
+    async def _choose_version(self, pending, number, trace):
+        if not 1 <= number <= len(pending.choices):
+            return self._ask(pending.session, pending.query, f'请在刚才的{len(pending.choices)}个版本中选择。',
+                             home_only=pending.home_only, choices=pending.choices)
+        track = pending.choices[number - 1]
+        if trace is not None:
+            trace.update(query=pending.query, artist=track.artist, title=track.title, source=track.source,
+                         method='ordinal', result='未播放')
+        if not self.library.ready or self.library.stale:
+            return dict(handled=True, say='曲库暂时不可用，请稍后再试。', end=True)
+        if self.cast_paused:
+            self.cancel_native_resume()
+        if track.source == 'netease_live':
+            if not self.library.speaker_cast or not track.speaker_track or pending.home_only:
+                return dict(handled=True, say='这个版本暂时无法投放。', end=True)
+            return await self.confirm_cast(pending.query, track, selected=True)
+        if track.source not in ('local', 'dav') or self.library.by_id.get(track.id) != track:
+            return dict(handled=True, say='曲库有变化，请重新点歌。', end=True)
+        found = Found('track', [track], artist=track.artist, title=track.title, source=track.source,
+                      method='ordinal', candidates=1)
+        return await self.play_found(found, trace, voice=True)
 
     async def _recover(self, intent, session, previous, turn, trace=None, *, utterance=''):
         if trace is not None:
@@ -538,7 +579,14 @@ class MusicPlayer:
             return dict(handled=True, say='纠错结果只有歌手，请说完整歌名。', end=True)
         if found.notice:
             if found.kind == 'ambiguous' and not previous:
-                return self._ask(session, found.corrected_query or query, found.notice, home_only=intent.home_only)
+                choices = found.choices[:3]
+                target = found.corrected_query or query
+                if session and choices and (all(t.source in ('local', 'dav') for t in choices) or
+                        (found.source == 'netease_live' and self.library.speaker_cast and not intent.home_only)):
+                    from .catalogue_match import choice_notice
+                    return self._ask(session, target, choice_notice(found.choices, selectable=True),
+                                     home_only=intent.home_only, choices=choices)
+                return self._ask(session, target, found.notice, home_only=intent.home_only)
             return {**self.notice(found), 'end': True}
         if found.kind == 'none':
             if previous:
@@ -553,7 +601,7 @@ class MusicPlayer:
         if self.voice_blocked and (not intent or intent.action != 'stop'):
             return dict(handled=True, say='', end=False)
         recovery = self.settings.backend == 'songloft' and self.settings.voice_recovery
-        pending = self.pending if recovery and self.awaiting() and self.pending[1] == session else None
+        pending = self.pending if recovery and self.awaiting() and self.pending.session == session else None
         self.reset_turn()
         turn = self._turn
         if recovery and session and (not intent or intent.action == 'play'):
@@ -566,7 +614,7 @@ class MusicPlayer:
         if intent and intent.action == 'lyrics':
             if not (recovery and session):
                 return NOT_HANDLED
-            if intent.home_only or (pending and pending[4]):
+            if intent.home_only or (pending and pending.home_only):
                 return dict(handled=True, say='仅查家庭曲库时不能按歌词找歌，请说歌名或歌手。', end=True)
             if not self.settings.rewrite_song:
                 return dict(handled=True, say='按歌词找歌需要先开启模型辅助纠错和结构化搜索改写。', end=True)
@@ -603,15 +651,22 @@ class MusicPlayer:
                     await self.stop()
                     return dict(handled=True, say='已停止播放。', end=True)
                 return dict(handled=True, say='已退出对话。', end=True)
+            if recovery and session:
+                number = version_number(text, names)
+                if number is not None:
+                    if pending and pending.choices:
+                        return await self._choose_version(pending, number, trace)
+                    if intent and intent.action == 'play' and clean(text, names).endswith(('个', '版本', '版')):
+                        return dict(handled=True, say='当前没有可选版本，请重新点歌。', end=True)
             # A bare “播放” answers the pending question, not a new shuffle request.
             if recovery and session and intent and intent.resume:
-                if pending and pending[3] is not None:
+                if pending and pending.track is not None:
                     intent = None
                 elif not self.queue:
                     return dict(handled=True, say='请说歌名或歌手。', end=False)
             if pending and not intent:
                 from .correction import followup_query
-                _, _, old, track, home_only = pending
+                old, track, home_only = pending.query, pending.track, pending.home_only
                 answer = clean(text, names)
                 if answer in ('取消', '算了', '不用了', '不是', '不对'):
                     if trace is not None:
@@ -639,7 +694,7 @@ class MusicPlayer:
             if not intent:
                 return NOT_HANDLED
             if recovery and intent.action == 'play' and intent.query and intent.explicit and self.library.ready:
-                if pending and pending[4] and not intent.platform:
+                if pending and pending.home_only and not intent.platform:
                     intent.home_only = True
                 # A bare follow-up is not permission to upload conversational text.
                 utterance = text if session and not pending and intent.mode != 'artist_only' else ''

@@ -131,6 +131,16 @@ def clean(text, names=()):
     return t
 
 
+def version_number(text, names=()):
+    """Only a whole ordinal reply, never a title containing an ordinal."""
+    match = re.fullmatch(r'(?:播放|播|放|选|选择|我要|我想听|听)?第([一二三四五六七八九十]|[0-9]{1,2})(?:个(?:版本)?|版(?:本)?|首)?',
+                         clean(text, names))
+    if match:
+        digit = match[1]
+        return int(digit) if digit.isdigit() else '一二三四五六七八九十'.index(digit) + 1
+    return None
+
+
 _HOME = r'(?:(?:家庭|本地)(?:曲库|歌库|音乐库)(?:里面|里|中)?的?|(?:曲库|歌库|音乐库)(?:(?:里面|里|中)的?|的))'
 _HOME_BEFORE = re.compile(rf'^(?:在|用|从)?{_HOME}(?=播放|播一下|放一首|放首|听一下)')
 _HOME_AFTER = re.compile(rf'^(?:从|在)?{_HOME}(?=.+)')

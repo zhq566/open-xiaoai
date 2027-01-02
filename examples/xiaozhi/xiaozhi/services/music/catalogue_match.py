@@ -59,6 +59,34 @@ def keys(title, artists):
     return result
 
 
+def choice_notice(choices, *, selectable=False):
+    """Speak common metadata once; never invent a version from a platform ID."""
+    shown = choices[:3]
+    numbers = ('第一个', '第二个', '第三个')[:len(shown)]
+    labels = [t.label() for t in shown]
+    albums = [a.strip()[:14] if a and a.isprintable() and '://' not in a else ''
+              for a in (t.album for t in shown)]
+    common = len(set(labels)) == 1
+    prefix = (labels[0] + '，' if common else '') + '找到多个版本'
+    if len(choices) > len(shown):
+        prefix += '，先列前三个'
+    if common and len(set(albums)) == 1:
+        message = prefix + ('，专辑信息相同。' if albums[0] else '，没有专辑信息。')
+        if selectable:
+            return message + '请选' + '、'.join(numbers[:-1]) + '或' + numbers[-1] + '。'
+    else:
+        details = []
+        for number, label, album in zip(numbers, labels, albums):
+            detail = '' if common else label
+            if album and labels.count(label) > 1:
+                detail += f'《{album}》'
+            details.append(number + (detail or '专辑未知'))
+        message = prefix + '：' + '，'.join(details) + '。'
+    if selectable:
+        return message + '播放第几个？'
+    return message + '请补充歌手或完整歌名。'
+
+
 class Index:
     def __init__(self, tracks, names, aliases=None):
         self.tracks = tracks
@@ -157,9 +185,9 @@ class Index:
                 identity += (normalize(track.album),)
             choices.setdefault(identity, track)
         if len(choices) > 1:
-            labels = '、'.join(t.label() for t in list(choices.values())[:3])
-            return Found('ambiguous', notice=f'找到多个版本：{labels}。请说出歌手和完整歌名。',
-                         candidates=len(choices), method=method)
+            options = tuple(choices.values())
+            return Found('ambiguous', notice=choice_notice(options), choices=options,
+                         candidates=len(options), method=method)
         track = next(iter(choices.values()))
         return Found('track', [track], artist=track.artist, title=track.title, score=score,
                      source=track.source, method=method, candidates=1)

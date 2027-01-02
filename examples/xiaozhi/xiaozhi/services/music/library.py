@@ -123,6 +123,8 @@ class Found:
     reason: str = ""
     correction: str = ""
     corrected_query: str = ""
+    # Ambiguous matches are never a playable queue or a panel preview.
+    choices: tuple = field(default=(), repr=False)
 
 
 class MusicLibrary:
